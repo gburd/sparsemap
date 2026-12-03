@@ -618,6 +618,360 @@ pub const SparseMap = struct {
         return self.words.items.len;
     }
 
+    /// Members held by entry `i`.
+    fn entryCard(self: *const SparseMap, i: usize) u64 {
+        const cum = self.entries.items(.cum);
+        const next = if (i + 1 < cum.len) cum[i + 1] else self.total;
+        return next - cum[i];
+    }
+
+    /// Members of bitmap entry `e` at window positions below `rel`.
+    fn windowRank(self: *const SparseMap, e: Entry, rel: u64) u64 {
+        assert(rel < window_bits);
+        const slot: u6 = @intCast(rel >> 6);
+        const below = (@as(u64, 1) << (slot * 2)) -% 1;
+        var n = onesCount(e.desc & below) * 64;
+        const first: usize = @intCast(e.aux);
+        const m: usize = @popCount(mixedMask(e.desc) & below);
+        for (self.words.items[first..][0..m]) |w| n += @popCount(w);
+        const bit: u6 = @intCast(rel & 63);
+        if (bit != 0) n += @popCount(self.slotWord(e, slot) & ((@as(u64, 1) << bit) - 1));
+        return n;
+    }
+
+    /// The number of members strictly below `x` (rank1 of the succinct
+    /// structure literature).  rank(0) is 0 and rank(maxInt(u64)) is the
+    /// cardinality.  O(log entries).
+    pub fn rank(self: *const SparseMap, x: u64) u64 {
+        const i = self.findEntry(x) orelse return 0;
+        const e = self.entryAt(i);
+        const rel = x - e.start;
+        if (e.isRun()) return e.cum + @min(rel, e.aux);
+        if (rel >= window_bits) return e.cum + self.entryCard(i);
+        return e.cum + self.windowRank(e, rel);
+    }
+
+    /// The number of positions in the inclusive range [lo, hi] whose
+    /// membership equals `value`, like the C sm_rank.  lo > hi gives 0.
+    /// The unset count includes position maxInt(u64), which is never a
+    /// member; the width of [0, maxInt(u64)] saturates at maxInt(u64).
+    /// O(log entries).
+    pub fn rankRange(self: *const SparseMap, lo: u64, hi: u64, value: bool) u64 {
+        if (lo > hi) return 0;
+        const upto = if (hi == std.math.maxInt(u64)) self.total else self.rank(hi + 1);
+        const set = upto - self.rank(lo);
+        if (value) return set;
+        return ((hi - lo) +| 1) - set;
+    }
+
+    /// Fill `out[i]` with `rank(xs[i])`.  `xs` need not be sorted.
+    /// Asserts out.len >= xs.len.  O(xs.len * log entries).
+    pub fn rankMany(self: *const SparseMap, xs: []const u64, out: []u64) void {
+        assert(out.len >= xs.len);
+        for (xs, out[0..xs.len]) |x, *o| o.* = self.rank(x);
+    }
+
+    /// The `n`-th (0-based) position whose membership equals `value`, or
+    /// null when there are not n + 1 such positions in [0, 2^64 - 1).  For
+    /// value false this counts the non-members before, between, inside and
+    /// after the entries, like the C 5.9 sm_select, so select(n, false) is
+    /// defined for every n < 2^64 - 1 - cardinality.  O(log entries).
+    pub fn select(self: *const SparseMap, n: u64, value: bool) ?u64 {
+        if (value) return self.select1(n);
+        return self.select0(n);
+    }
+
+    fn select1(self: *const SparseMap, n: u64) ?u64 {
+        if (n >= self.total) return null;
+        const cum = self.entries.items(.cum);
+        // Last entry whose prefix count is <= n.
+        var lo: usize = 0;
+        var hi: usize = cum.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (cum[mid] <= n) lo = mid + 1 else hi = mid;
+        }
+        const e = self.entryAt(lo - 1);
+        const k = n - e.cum;
+        if (e.isRun()) return e.start + k;
+        return e.start + self.windowSelect(e, k, true);
+    }
+
+    fn select0(self: *const SparseMap, n: u64) ?u64 {
+        const starts = self.entries.items(.start);
+        const cum = self.entries.items(.cum);
+        // Last entry with at most n non-members before its start; the
+        // count start - cum never decreases from one entry to the next.
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] - cum[mid] <= n) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return if (n <= max_member) n else null;
+        const i = lo - 1;
+        const e = self.entryAt(i);
+        const card = self.entryCard(i);
+        const k = n - (e.start - e.cum);
+        if (!e.isRun() and k < window_bits - card) {
+            const x = e.start + self.windowSelect(e, k, false);
+            return if (x <= max_member) x else null;
+        }
+        // Past the entry: n non-members and every member up to here lie
+        // below the answer.
+        const x = std.math.add(u64, n, e.cum + card) catch return null;
+        return if (x <= max_member) x else null;
+    }
+
+    /// Window position of the `k`-th bit equal to `value` in bitmap entry
+    /// `e`; the caller guarantees it exists.
+    fn windowSelect(self: *const SparseMap, e: Entry, k: u64, value: bool) u64 {
+        var left = k;
+        var pool: usize = @intCast(e.aux);
+        for (0..window_words) |s| {
+            const flag = slotFlag(e.desc, @intCast(s));
+            var w: u64 = switch (flag) {
+                0b11 => std.math.maxInt(u64),
+                0b10 => blk: {
+                    pool += 1;
+                    break :blk self.words.items[pool - 1];
+                },
+                else => 0,
+            };
+            if (!value) w = ~w;
+            const c: u64 = @popCount(w);
+            if (left < c) return s * 64 + selectInWord(w, left);
+            left -= c;
+        }
+        unreachable; // The caller checked the count.
+    }
+
+    /// Fill `out[i]` with `select(ks[i], true)`.  `ks` need not be sorted.
+    /// Asserts out.len >= ks.len.  O(ks.len * log entries).
+    pub fn selectMany(self: *const SparseMap, ks: []const u64, out: []?u64) void {
+        assert(out.len >= ks.len);
+        for (ks, out[0..ks.len]) |k, *o| o.* = self.select1(k);
+    }
+
+    /// The smallest member, or null for the empty map.  O(1).
+    pub fn minimum(self: *const SparseMap) ?u64 {
+        if (self.entries.len == 0) return null;
+        return self.entryMin(self.entryAt(0));
+    }
+
+    /// The largest member, or null for the empty map.  O(1).
+    pub fn maximum(self: *const SparseMap) ?u64 {
+        if (self.entries.len == 0) return null;
+        return self.entryMax(self.entryAt(self.entries.len - 1));
+    }
+
+    fn entryMin(self: *const SparseMap, e: Entry) u64 {
+        if (e.isRun()) return e.start;
+        const s: u6 = @intCast(@ctz(e.desc) / 2);
+        return e.start + @as(u64, s) * 64 + @ctz(self.slotWord(e, s));
+    }
+
+    fn entryMax(self: *const SparseMap, e: Entry) u64 {
+        if (e.isRun()) return e.start + (e.aux - 1);
+        const s: u6 = @intCast((63 - @clz(e.desc)) / 2);
+        return e.start + @as(u64, s) * 64 + (63 - @clz(self.slotWord(e, s)));
+    }
+
+    /// The smallest member >= `x`, or null.  Note that the C sm_next_member
+    /// is exclusive: sm_next_member(m, p) is nextMember(p + 1).
+    /// O(log entries).
+    pub fn nextMember(self: *const SparseMap, x: u64) ?u64 {
+        var next: usize = 0;
+        if (self.findEntry(x)) |i| {
+            const e = self.entryAt(i);
+            const rel = x - e.start;
+            if (e.isRun()) {
+                if (rel < e.aux) return x;
+            } else if (rel < window_bits) {
+                if (self.windowNext(e, rel)) |p| return e.start + p;
+            }
+            next = i + 1;
+        }
+        if (next == self.entries.len) return null;
+        return self.entryMin(self.entryAt(next));
+    }
+
+    /// The largest member <= `x`, or null.  Note that the C sm_prev_member
+    /// is exclusive: sm_prev_member(m, p) is prevMember(p - 1).
+    /// O(log entries).
+    pub fn prevMember(self: *const SparseMap, x: u64) ?u64 {
+        const i = self.findEntry(x) orelse return null;
+        const e = self.entryAt(i);
+        const rel = x - e.start;
+        if (e.isRun()) return e.start + @min(rel, e.aux - 1);
+        if (rel >= window_bits) return self.entryMax(e);
+        if (self.windowPrev(e, rel)) |p| return e.start + p;
+        if (i == 0) return null;
+        return self.entryMax(self.entryAt(i - 1));
+    }
+
+    /// First set window position >= rel in bitmap entry `e`.
+    fn windowNext(self: *const SparseMap, e: Entry, rel: u64) ?u64 {
+        const s0: u6 = @intCast(rel >> 6);
+        const w = self.slotWord(e, s0) & (@as(u64, std.math.maxInt(u64)) << @intCast(rel & 63));
+        if (w != 0) return @as(u64, s0) * 64 + @ctz(w);
+        if (s0 == 31) return null;
+        const d = e.desc & (@as(u64, std.math.maxInt(u64)) << (s0 + 1) * 2);
+        if (d == 0) return null;
+        const s: u6 = @intCast(@ctz(d) / 2);
+        return @as(u64, s) * 64 + @ctz(self.slotWord(e, s));
+    }
+
+    /// Last set window position <= rel in bitmap entry `e`.
+    fn windowPrev(self: *const SparseMap, e: Entry, rel: u64) ?u64 {
+        const s0: u6 = @intCast(rel >> 6);
+        const bit: u6 = @intCast(rel & 63);
+        const keep = if (bit == 63) std.math.maxInt(u64) else (@as(u64, 2) << bit) - 1;
+        const w = self.slotWord(e, s0) & keep;
+        if (w != 0) return @as(u64, s0) * 64 + (63 - @clz(w));
+        const d = e.desc & ((@as(u64, 1) << (s0 * 2)) -% 1);
+        if (d == 0) return null;
+        const s: u6 = @intCast((63 - @clz(d)) / 2);
+        return @as(u64, s) * 64 + (63 - @clz(self.slotWord(e, s)));
+    }
+
+    /// An ascending iterator over the members.  The map must not change
+    /// while the iterator is in use.
+    pub fn iterator(self: *const SparseMap) Iterator {
+        return .{ .m = self, .i = 0 };
+    }
+
+    /// A descending iterator over the members.  The map must not change
+    /// while the iterator is in use.
+    pub fn reverseIterator(self: *const SparseMap) ReverseIterator {
+        return .{ .m = self, .i = self.entries.len };
+    }
+
+    /// Ascending member iteration; see `SparseMap.iterator`.
+    pub const Iterator = struct {
+        m: *const SparseMap,
+        /// Next entry to load.
+        i: usize,
+        /// Unvisited bits of the current word, whose bit 0 is `base`.
+        word: u64 = 0,
+        base: u64 = 0,
+        /// Unvisited slots of the current bitmap entry.
+        desc: u64 = 0,
+        start: u64 = 0,
+        pool: usize = 0,
+        /// Unvisited part of the current run.
+        run_next: u64 = 0,
+        run_left: u64 = 0,
+
+        /// The next member in ascending order, or null at the end.
+        pub fn next(it: *Iterator) ?u64 {
+            while (true) {
+                if (it.word != 0) {
+                    const b = @ctz(it.word);
+                    it.word &= it.word - 1;
+                    return it.base + b;
+                }
+                if (it.run_left != 0) {
+                    it.run_left -= 1;
+                    it.run_next += 1;
+                    return it.run_next - 1;
+                }
+                if (it.desc != 0) {
+                    const s: u6 = @intCast(@ctz(it.desc) / 2);
+                    const flag: u2 = @truncate(it.desc >> (s * 2));
+                    it.desc &= ~(@as(u64, 3) << (s * 2));
+                    it.base = it.start + @as(u64, s) * 64;
+                    if (flag == 0b11) {
+                        it.word = std.math.maxInt(u64);
+                    } else {
+                        it.word = it.m.words.items[it.pool];
+                        it.pool += 1;
+                    }
+                    continue;
+                }
+                if (it.i == it.m.entries.len) return null;
+                const e = it.m.entryAt(it.i);
+                it.i += 1;
+                if (e.isRun()) {
+                    it.run_next = e.start;
+                    it.run_left = e.aux;
+                } else {
+                    it.desc = e.desc;
+                    it.start = e.start;
+                    it.pool = @intCast(e.aux);
+                }
+            }
+        }
+    };
+
+    /// Descending member iteration; see `SparseMap.reverseIterator`.
+    pub const ReverseIterator = struct {
+        m: *const SparseMap,
+        /// One past the next entry to load.
+        i: usize,
+        /// Unvisited bits of the current word, whose bit 0 is `base`.
+        word: u64 = 0,
+        base: u64 = 0,
+        /// Unvisited slots of the current bitmap entry.
+        desc: u64 = 0,
+        start: u64 = 0,
+        /// One past the last unvisited mixed word.
+        pool: usize = 0,
+        /// Unvisited part of the current run: [run_start, run_start + run_left).
+        run_start: u64 = 0,
+        run_left: u64 = 0,
+
+        /// The next member in descending order, or null at the end.
+        pub fn next(it: *ReverseIterator) ?u64 {
+            while (true) {
+                if (it.word != 0) {
+                    const b: u6 = @intCast(63 - @clz(it.word));
+                    it.word &= ~(@as(u64, 1) << b);
+                    return it.base + b;
+                }
+                if (it.run_left != 0) {
+                    it.run_left -= 1;
+                    return it.run_start + it.run_left;
+                }
+                if (it.desc != 0) {
+                    const s: u6 = @intCast((63 - @clz(it.desc)) / 2);
+                    const flag: u2 = @truncate(it.desc >> (s * 2));
+                    it.desc &= ~(@as(u64, 3) << (s * 2));
+                    it.base = it.start + @as(u64, s) * 64;
+                    if (flag == 0b11) {
+                        it.word = std.math.maxInt(u64);
+                    } else {
+                        it.pool -= 1;
+                        it.word = it.m.words.items[it.pool];
+                    }
+                    continue;
+                }
+                if (it.i == 0) return null;
+                it.i -= 1;
+                const e = it.m.entryAt(it.i);
+                if (e.isRun()) {
+                    it.run_start = e.start;
+                    it.run_left = e.aux;
+                } else {
+                    it.desc = e.desc;
+                    it.start = e.start;
+                    it.pool = @intCast(e.aux + mixedCount(e.desc));
+                }
+            }
+        }
+    };
+
+    /// Every member in ascending order, in a new slice allocated from
+    /// `gpa` that the caller frees.  Errors: OutOfMemory, including when
+    /// the cardinality does not fit a usize.
+    pub fn toArray(self: *const SparseMap, gpa: Allocator) Error![]u64 {
+        const n = std.math.cast(usize, self.total) orelse return error.OutOfMemory;
+        const out = try gpa.alloc(u64, n);
+        var it = self.iterator();
+        for (out) |*o| o.* = it.next().?;
+        return out;
+    }
+
     /// Move a builder's output into a new map owned by `gpa`.  The
     /// builder is left empty.
     fn fromBuilder(gpa: Allocator, b: *Builder) Error!SparseMap {
@@ -832,6 +1186,23 @@ fn expandDesc(desc: u64, mixed: []const u64, w: *Window) void {
         }
         d >>= 2;
     }
+}
+
+/// Position of the `k`-th (0-based) set bit of `w`; k < @popCount(w).
+fn selectInWord(w: u64, k: u64) u64 {
+    var x = w;
+    var left = k;
+    var pos: u64 = 0;
+    inline for (.{ 32, 16, 8 }) |half| {
+        const low: u64 = @popCount(x & ((@as(u64, 1) << half) - 1));
+        if (left >= low) {
+            left -= low;
+            x >>= half;
+            pos += half;
+        }
+    }
+    while (left > 0) : (left -= 1) x &= x - 1;
+    return pos + @ctz(x);
 }
 
 /// Set bits [a, b) of `w`, a <= b <= 2048.
