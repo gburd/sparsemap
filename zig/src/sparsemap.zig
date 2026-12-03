@@ -307,11 +307,22 @@ fn sourceWindow(src: anytype, s: Seg, win: u64) Window {
 /// Feed `a op b` over windows [win_lo, win_hi) to `sink` (a Builder or a
 /// Counter).  Spans where neither side has mixed bits cost O(1) however
 /// many windows they cover.
-fn merge(sink: anytype, a: anytype, b: anytype, op: Op, win_lo: u64, win_hi: u64) Error!void {
+fn merge(sink: anytype, a: anytype, b: anytype, op: Op, win_lo: u64, win_hi: u64) !void {
     var win = win_lo;
     while (win < win_hi and !sink.done()) {
         const sa = a.seg(win);
         const sb = b.seg(win);
+        // Spans where the result is empty whatever the other side holds.
+        const a_kills = sa.kind == .zero and (op == .@"and" or op == .andnot);
+        const b_kills = (sb.kind == .zero and op == .@"and") or (sb.kind == .ones and op == .andnot);
+        if (a_kills or b_kills) {
+            var end = win_hi;
+            if (a_kills) end = @min(end, sa.end);
+            if (b_kills) end = @min(end, sb.end);
+            if (a_kills and b_kills) end = @min(win_hi, @max(sa.end, sb.end));
+            win = end;
+            continue;
+        }
         if (sa.kind != .bits and sb.kind != .bits) {
             const end = @min(sa.end, sb.end, win_hi);
             if (op.bit(sa.kind == .ones, sb.kind == .ones)) {
@@ -339,12 +350,12 @@ const Counter = struct {
         return c.any and c.count > 0;
     }
 
-    fn pushRun(c: *Counter, start: u64, len: u64) Error!void {
+    fn pushRun(c: *Counter, start: u64, len: u64) error{}!void {
         _ = start;
         c.count += len;
     }
 
-    fn pushWindow(c: *Counter, start: u64, w: *const Window) Error!void {
+    fn pushWindow(c: *Counter, start: u64, w: *const Window) error{}!void {
         _ = start;
         for (w) |x| c.count += @popCount(x);
     }
@@ -605,6 +616,163 @@ pub const SparseMap = struct {
             if (desc[j] != run_tag) return @intCast(aux[j]);
         }
         return self.words.items.len;
+    }
+
+    /// Move a builder's output into a new map owned by `gpa`.  The
+    /// builder is left empty.
+    fn fromBuilder(gpa: Allocator, b: *Builder) Error!SparseMap {
+        var m = SparseMap.init(gpa);
+        try m.entries.ensureTotalCapacity(gpa, b.entries.items.len);
+        for (b.entries.items) |e| m.entries.appendAssumeCapacity(e);
+        m.words = b.words;
+        b.words = .empty;
+        m.total = b.card;
+        return m;
+    }
+
+    /// Replace this map's contents with `other`'s, taking its memory.
+    fn takeFrom(self: *SparseMap, other: *SparseMap) void {
+        self.entries.deinit(self.gpa);
+        self.words.deinit(self.gpa);
+        self.entries = other.entries;
+        self.words = other.words;
+        self.total = other.total;
+        other.* = SparseMap.init(other.gpa);
+    }
+
+    /// A new map, allocated from `gpa`, holding `a op b`.  Neither input
+    /// changes.  O(entries of a + entries of b + output); runs on both
+    /// sides combine in O(1) however long they are.  The caller owns the
+    /// result and frees it with `deinit`.
+    pub fn combine(gpa: Allocator, a: *const SparseMap, b: *const SparseMap, op: Op) Error!SparseMap {
+        var bld: Builder = .{ .gpa = gpa };
+        defer bld.deinit();
+        var ca = MapCursor.init(a, 0);
+        var cb = MapCursor.init(b, 0);
+        try merge(&bld, &ca, &cb, op, 0, window_count);
+        try bld.finish();
+        return fromBuilder(gpa, &bld);
+    }
+
+    /// A new map holding the members of `a` or `b` (or both).  See
+    /// `combine` for cost and ownership.
+    pub fn unionOf(gpa: Allocator, a: *const SparseMap, b: *const SparseMap) Error!SparseMap {
+        return combine(gpa, a, b, .@"or");
+    }
+
+    /// A new map holding the members of both `a` and `b`.  See `combine`.
+    pub fn intersectionOf(gpa: Allocator, a: *const SparseMap, b: *const SparseMap) Error!SparseMap {
+        return combine(gpa, a, b, .@"and");
+    }
+
+    /// A new map holding the members of `a` that `b` lacks.  See `combine`.
+    pub fn differenceOf(gpa: Allocator, a: *const SparseMap, b: *const SparseMap) Error!SparseMap {
+        return combine(gpa, a, b, .andnot);
+    }
+
+    /// A new map holding the members of exactly one of `a` and `b`.  See
+    /// `combine`.
+    pub fn symmetricDifferenceOf(gpa: Allocator, a: *const SparseMap, b: *const SparseMap) Error!SparseMap {
+        return combine(gpa, a, b, .xor);
+    }
+
+    /// Replace this map with `self op other`.  `other` may be `self`.  On
+    /// OutOfMemory the map is unchanged.  Cost as `combine`; the old
+    /// storage is freed once the result is built.
+    pub fn combineWith(self: *SparseMap, other: *const SparseMap, op: Op) Error!void {
+        var r = try combine(self.gpa, self, other, op);
+        self.takeFrom(&r);
+    }
+
+    /// Add every member of `other`.  See `combineWith`.
+    pub fn unionWith(self: *SparseMap, other: *const SparseMap) Error!void {
+        if (other.isEmpty()) return;
+        try self.combineWith(other, .@"or");
+    }
+
+    /// Keep only the members `other` also holds.  See `combineWith`.
+    pub fn intersectWith(self: *SparseMap, other: *const SparseMap) Error!void {
+        if (self.isEmpty()) return;
+        try self.combineWith(other, .@"and");
+    }
+
+    /// Remove every member of `other`.  See `combineWith`.
+    pub fn differenceWith(self: *SparseMap, other: *const SparseMap) Error!void {
+        if (self.isEmpty() or other.isEmpty()) return;
+        try self.combineWith(other, .andnot);
+    }
+
+    /// Keep the members held by exactly one of the two maps.  See
+    /// `combineWith`.
+    pub fn symmetricDifferenceWith(self: *SparseMap, other: *const SparseMap) Error!void {
+        if (other.isEmpty()) return;
+        try self.combineWith(other, .xor);
+    }
+
+    /// Count `a op b` without building it.
+    fn countOp(a: *const SparseMap, b: *const SparseMap, op: Op, any: bool) u64 {
+        var c: Counter = .{ .any = any };
+        var ca = MapCursor.init(a, 0);
+        var cb = MapCursor.init(b, 0);
+        merge(&c, &ca, &cb, op, 0, window_count) catch |e| switch (e) {};
+        return c.count;
+    }
+
+    /// The number of members of `a` and `b` both.  Does not allocate.
+    /// O(entries of a + entries of b).
+    pub fn intersectionCardinality(a: *const SparseMap, b: *const SparseMap) u64 {
+        return countOp(a, b, .@"and", false);
+    }
+
+    /// The number of members of `a` or `b`.  Does not allocate.  Same cost
+    /// as `intersectionCardinality`.
+    pub fn unionCardinality(a: *const SparseMap, b: *const SparseMap) u64 {
+        return a.total + (b.total - intersectionCardinality(a, b));
+    }
+
+    /// The number of members of `a` that `b` lacks.  Does not allocate.
+    pub fn differenceCardinality(a: *const SparseMap, b: *const SparseMap) u64 {
+        return a.total - intersectionCardinality(a, b);
+    }
+
+    /// The number of members of exactly one of `a` and `b`.  Does not
+    /// allocate.
+    pub fn xorCardinality(a: *const SparseMap, b: *const SparseMap) u64 {
+        const both = intersectionCardinality(a, b);
+        return (a.total - both) + (b.total - both);
+    }
+
+    /// True when `a` and `b` share a member.  Stops at the first shared
+    /// window.  Does not allocate.
+    pub fn intersects(a: *const SparseMap, b: *const SparseMap) bool {
+        return countOp(a, b, .@"and", true) != 0;
+    }
+
+    /// True when every member of `a` is a member of `b`.  Does not
+    /// allocate.
+    pub fn isSubset(a: *const SparseMap, b: *const SparseMap) bool {
+        if (a.total > b.total) return false;
+        return countOp(a, b, .andnot, true) == 0;
+    }
+
+    /// True when `a` and `b` hold the same members.  The representation is
+    /// canonical, so this compares the arrays directly: O(entries).
+    pub fn equals(a: *const SparseMap, b: *const SparseMap) bool {
+        if (a.total != b.total or a.entries.len != b.entries.len) return false;
+        inline for (.{ .start, .desc, .aux }) |f| {
+            if (!std.mem.eql(u64, a.entries.items(f), b.entries.items(f))) return false;
+        }
+        return std.mem.eql(u64, a.words.items, b.words.items);
+    }
+
+    /// A deep copy allocated from `gpa`.  The caller owns it.
+    pub fn clone(self: *const SparseMap, gpa: Allocator) Error!SparseMap {
+        var m = SparseMap.init(gpa);
+        errdefer m.deinit();
+        m.entries = try self.entries.clone(gpa);
+        m.words = try self.words.clone(gpa);
+        m.total = self.total;
+        return m;
     }
 
     /// Check every structural invariant; used by the tests and after

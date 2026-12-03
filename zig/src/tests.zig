@@ -274,3 +274,120 @@ fn rangeOpsAlloc(gpa: std.mem.Allocator) !void {
 test "range ops survive every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, rangeOpsAlloc, .{});
 }
+
+/// Build a random map and its oracle.
+fn randomMap(m: *SparseMap, o: *Oracle, r: std.Random, ops: usize) !void {
+    for (0..ops) |_| try randomOp(m, o, r);
+}
+
+test "set ops and fused cardinalities match the oracle" {
+    var prng = std.Random.DefaultPrng.init(0x5e7);
+    const r = prng.random();
+    const ops = [_]sm.Op{ .@"and", .@"or", .andnot, .xor };
+    for (0..40) |_| {
+        var a = SparseMap.init(testing.allocator);
+        defer a.deinit();
+        var b = SparseMap.init(testing.allocator);
+        defer b.deinit();
+        var oa: Oracle = .{};
+        defer oa.deinit();
+        var ob: Oracle = .{};
+        defer ob.deinit();
+        try randomMap(&a, &oa, r, r.uintLessThan(usize, 40));
+        try randomMap(&b, &ob, r, r.uintLessThan(usize, 40));
+        for (ops) |op| {
+            // The oracle result: oa op ob, one interval of ob at a time is
+            // not enough for AND, so rebuild it from the cut points.
+            var want: Oracle = .{};
+            defer want.deinit();
+            try oracleCombine(&want, &oa, &ob, op);
+            var got = try SparseMap.combine(testing.allocator, &a, &b, op);
+            defer got.deinit();
+            try checkAgainst(&got, &want, r);
+            const card = want.cardinality();
+            switch (op) {
+                .@"and" => try testing.expectEqual(card, SparseMap.intersectionCardinality(&a, &b)),
+                .@"or" => try testing.expectEqual(card, SparseMap.unionCardinality(&a, &b)),
+                .andnot => try testing.expectEqual(card, SparseMap.differenceCardinality(&a, &b)),
+                .xor => try testing.expectEqual(card, SparseMap.xorCardinality(&a, &b)),
+            }
+            var inplace = try a.clone(testing.allocator);
+            defer inplace.deinit();
+            switch (op) {
+                .@"and" => try inplace.intersectWith(&b),
+                .@"or" => try inplace.unionWith(&b),
+                .andnot => try inplace.differenceWith(&b),
+                .xor => try inplace.symmetricDifferenceWith(&b),
+            }
+            try testing.expect(inplace.equals(&got));
+        }
+        const inter = SparseMap.intersectionCardinality(&a, &b);
+        try testing.expectEqual(inter != 0, SparseMap.intersects(&a, &b));
+        try testing.expectEqual(inter == a.cardinality(), SparseMap.isSubset(&a, &b));
+        try testing.expect(SparseMap.isSubset(&a, &a));
+        try testing.expect(a.equals(&a));
+        try testing.expectEqual(oracleEq(&oa, &ob), a.equals(&b));
+    }
+}
+
+test "in-place set ops with self as the other operand" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    try m.addRange(10, 5000);
+    _ = try m.add(1 << 50);
+    try m.unionWith(&m);
+    try testing.expectEqual(@as(u64, 4991), m.cardinality());
+    try m.intersectWith(&m);
+    try testing.expectEqual(@as(u64, 4991), m.cardinality());
+    try m.symmetricDifferenceWith(&m);
+    try testing.expect(m.isEmpty() and m.validate());
+}
+
+fn oracleEq(a: *const Oracle, b: *const Oracle) bool {
+    if (a.iv.items.len != b.iv.items.len) return false;
+    for (a.iv.items, b.iv.items) |x, y| if (x[0] != y[0] or x[1] != y[1]) return false;
+    return true;
+}
+
+/// want = a op b, computed interval by interval through Oracle.apply.
+fn oracleCombine(want: *Oracle, a: *const Oracle, b: *const Oracle, op: sm.Op) !void {
+    for (a.iv.items) |v| try want.apply(v[0], v[1], .@"or");
+    switch (op) {
+        .@"or", .andnot, .xor => for (b.iv.items) |v| try want.apply(v[0], v[1], op),
+        .@"and" => {
+            var nb: Oracle = .{};
+            defer nb.deinit();
+            // a AND b = a ANDNOT (complement of b).
+            try nb.apply(0, max_u64, .@"or");
+            for (b.iv.items) |v| try nb.apply(v[0], v[1], .andnot);
+            for (nb.iv.items) |v| try want.apply(v[0], v[1], .andnot);
+        },
+    }
+}
+
+fn setOpsAlloc(gpa: std.mem.Allocator) !void {
+    var a = SparseMap.init(gpa);
+    defer a.deinit();
+    var b = SparseMap.init(gpa);
+    defer b.deinit();
+    try a.addRange(0, 10000);
+    _ = try a.add(1 << 44);
+    try b.addRange(5000, 1 << 33);
+    _ = try b.add(7);
+    _ = try b.remove(6000);
+    for ([_]sm.Op{ .@"and", .@"or", .andnot, .xor }) |op| {
+        var r = try SparseMap.combine(gpa, &a, &b, op);
+        r.deinit();
+    }
+    var c = try a.clone(gpa);
+    defer c.deinit();
+    try c.unionWith(&b);
+    try c.intersectWith(&a);
+    try c.symmetricDifferenceWith(&b);
+    try c.differenceWith(&a);
+    if (!c.validate()) return error.TestUnexpectedResult;
+}
+
+test "set ops survive every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, setOpsAlloc, .{});
+}
