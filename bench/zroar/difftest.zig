@@ -16,13 +16,16 @@
 //! A second phase injects allocation failures (std.testing.FailingAllocator)
 //! into `set`, then lifts them and keeps using the bitmap: after an
 //! error.OutOfMemory the bitmap must still satisfy its invariants and hold
-//! the oracle's set, give or take the value whose insert failed.
+//! the oracle's set, give or take the value whose insert failed.  A third
+//! phase fails each allocation of And, Or, fastOr, orInPlace, compact,
+//! clone, fromSortedList and toArray in turn, checking the operands and
+//! (through the DebugAllocator) that nothing leaks.
 //!
 //! Value streams mix: scattered (any u64), clustered (a random base plus a
 //! small offset), dense (enough values under one high48 key to force bitmap
 //! containers), and edge values (0, 65535, 65536, 2^48, 2^64 - 1, ...).
 //!
-//!     zroar-difftest [--seed N] [--seconds S] [--checks N] [--phase ops|oom|all]
+//!     zroar-difftest [--seed N] [--seconds S] [--checks N] [--phase ops|oom|allocops|all]
 //!
 //! Prints a progress line per round and a final `checks` total.  The first
 //! disagreement prints the seed, round and operation and exits 1.
@@ -477,10 +480,106 @@ fn oomRound(gpa: std.mem.Allocator, rnd: std.Random, fail_at: usize) !bool {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 3: allocation failure in the other allocating operations
+// ---------------------------------------------------------------------------
+
+const AllocOp = enum { and_, or_, fast_or, or_in_place, compact, clone, from_sorted, to_array };
+
+/// Runs `op` once through a FailingAllocator that fails allocation number
+/// `fail_at`.  Returns false once `fail_at` is past the operation's last
+/// allocation (the run succeeded).  On failure the inputs must still hold
+/// their sets (orInPlace may leave `a` holding any superset of a that is a
+/// subset of a | b, and valid), and the DebugAllocator must see no leak.
+fn allocOpOnce(gpa: std.mem.Allocator, a_s: *Subject, b_s: *Subject, op: AllocOp, fail_at: usize) !bool {
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+    const fal = fa.allocator();
+    // Operands live in the failing allocator too, so growth inside the
+    // operation draws from it.
+    var a = try Bitmap.fromBufferCopy(gpa, a_s.bm.toBuffer());
+    a.allocator = fal;
+    defer a.deinit();
+    const b = &b_s.bm;
+    var want_or = try oracleSetOp(gpa, a_s.o.items, b_s.o.items, .or_);
+    defer want_or.deinit(gpa);
+    var want_and = try oracleSetOp(gpa, a_s.o.items, b_s.o.items, .and_);
+    defer want_and.deinit(gpa);
+    const result: anyerror!void = switch (op) {
+        .and_ => blk: {
+            var r = Bitmap.And(fal, &a, b) catch |e| break :blk e;
+            defer r.deinit();
+            try compareAll(gpa, &r, &want_and);
+        },
+        .or_ => blk: {
+            var r = Bitmap.Or(fal, &a, b) catch |e| break :blk e;
+            defer r.deinit();
+            try compareAll(gpa, &r, &want_or);
+        },
+        .fast_or => blk: {
+            var r = Bitmap.fastOr(fal, &.{ &a, b }) catch |e| break :blk e;
+            defer r.deinit();
+            try compareAll(gpa, &r, &want_or);
+        },
+        .or_in_place => blk: {
+            a.orInPlace(b) catch |e| break :blk e;
+            try compareAll(gpa, &a, &want_or);
+        },
+        .compact => blk: {
+            a.compact() catch |e| break :blk e;
+        },
+        .clone => blk: {
+            var r = a.clone() catch |e| break :blk e;
+            defer r.deinit();
+            try compareAll(gpa, &r, &a_s.o);
+        },
+        .from_sorted => blk: {
+            var r = Bitmap.fromSortedList(fal, a_s.o.items) catch |e| break :blk e;
+            defer r.deinit();
+            try compareAll(gpa, &r, &a_s.o);
+        },
+        .to_array => blk: {
+            const arr = a.toArray(fal) catch |e| break :blk e;
+            fal.free(arr);
+        },
+    };
+    if (result) |_| {
+        try compareAll(gpa, &a, if (op == .or_in_place) &want_or else &a_s.o);
+        return false;
+    } else |err| {
+        if (err != error.OutOfMemory) fail("alloc-op {s}: error {s}", .{ @tagName(op), @errorName(err) });
+        checks += 1;
+        try checkInvariants(gpa, &a);
+        if (op == .or_in_place) {
+            // Partial union: a must be a superset of a and a subset of a | b.
+            for (a_s.o.items) |x| if (!a.contains(x)) fail("orInPlace OOM lost member {d}", .{x});
+            const arr = try a.toArray(gpa);
+            defer gpa.free(arr);
+            for (arr) |x| if (!oracleContains(&want_or, x)) fail("orInPlace OOM invented {d}", .{x});
+            checks += arr.len + a_s.o.items.len;
+        } else {
+            try compareAll(gpa, &a, &a_s.o);
+        }
+        return true;
+    }
+}
+
+fn allocOpsRound(gpa: std.mem.Allocator, rnd: std.Random) !void {
+    const profile = rnd.enumValue(Profile);
+    var a_s = try randomSubject(gpa, rnd, profile, rnd.uintLessThan(usize, 3000));
+    defer a_s.deinit(gpa);
+    var b_s = try randomSubject(gpa, rnd, profile, rnd.uintLessThan(usize, 3000));
+    defer b_s.deinit(gpa);
+    for (std.enums.values(AllocOp)) |op| {
+        var fail_at: usize = 0;
+        op_no = @intFromEnum(op);
+        while (try allocOpOnce(gpa, &a_s, &b_s, op, fail_at)) fail_at += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
 
-const Phase = enum { ops, oom, all };
+const Phase = enum { ops, oom, allocops, all };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -513,12 +612,17 @@ pub fn main(init: std.process.Init) !void {
         round_seed = seed +% round_no *% 0x9E37_79B9_7F4A_7C15;
         var prng = std.Random.DefaultPrng.init(round_seed);
         const rnd = prng.random();
-        const do_oom = switch (phase) {
-            .ops => false,
-            .oom => true,
-            .all => round_no % 4 == 3,
+        const kind: Phase = switch (phase) {
+            .all => switch (round_no % 4) {
+                0, 1 => .ops,
+                2 => .allocops,
+                else => .oom,
+            },
+            else => phase,
         };
-        if (do_oom) {
+        if (kind == .allocops) {
+            try allocOpsRound(gpa, rnd);
+        } else if (kind == .oom) {
             if (try oomRound(gpa, rnd, 1 + rnd.uintLessThan(usize, 40))) oom_failures += 1;
         } else {
             try opsRound(gpa, rnd);
