@@ -1,0 +1,491 @@
+//! A compressed bitmap over the 64-bit universe [0, 2^64 - 1), the native
+//! Zig port of the sparsemap C library.
+//!
+//! The set is kept as a sorted array of entries, one per occupied 2048-bit
+//! window or per run of set bits that starts on a window boundary.  A
+//! bitmap entry stores the C library's 2-bit-per-word descriptor and only
+//! its mixed words; a run entry stores a 64-bit length.  See DESIGN.md.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+/// Bits in one window.  The C library calls this the chunk capacity.
+pub const window_bits: u64 = 2048;
+/// 64-bit words in one window.
+pub const window_words: usize = 32;
+/// The largest value that can ever be a member: 2^64 - 2.  The value
+/// 2^64 - 1 is outside the member universe, as in the C library, where it
+/// is the SM_IDX_MAX "not found" sentinel.
+pub const max_member: u64 = std.math.maxInt(u64) - 1;
+
+/// Start of the highest window, whose last bit is maxInt(u64).
+const top_window: u64 = std.math.maxInt(u64) - (window_bits - 1);
+
+/// One window's bits, word 0 holding bits 0..63.
+pub const Window = [window_words]u64;
+
+/// The descriptor tag of a run entry.  A bitmap descriptor never uses the
+/// 2-bit flag 01 (the C library's reduced-capacity flag) in slot 31, so
+/// the top bits 01 are free to mark a run, exactly as in the C RLE chunk.
+const run_tag: u64 = 0x4000_0000_0000_0000;
+const hi_bits: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+const lo_bits: u64 = 0x5555_5555_5555_5555;
+
+/// Errors of the mutating operations that allocate.
+pub const Error = error{OutOfMemory};
+/// Errors of add-style operations: allocation failure, or an index outside
+/// the member universe (only maxInt(u64)).
+pub const AddError = error{ OutOfMemory, OutOfRange };
+
+/// One element of the sorted entry array.
+const Entry = struct {
+    /// First bit the entry covers; always a multiple of window_bits.
+    start: u64,
+    /// Bitmap: 32 two-bit flags (00 zero word, 11 all-ones word, 10 mixed
+    /// word kept in the pool).  Run: exactly run_tag.
+    desc: u64,
+    /// Bitmap: index of the first mixed word in the word pool.  Run: the
+    /// number of set bits [start, start + aux), at least 1.
+    aux: u64,
+    /// Members in all entries before this one (a prefix sum).
+    cum: u64,
+
+    fn isRun(e: Entry) bool {
+        return e.desc == run_tag;
+    }
+
+    /// Index of the last window the entry covers.  Kept as a window index
+    /// so the top window never needs the unrepresentable value 2^64.
+    fn lastWindow(e: Entry) u64 {
+        if (e.isRun()) return (e.start + (e.aux - 1)) >> 11;
+        return e.start >> 11;
+    }
+};
+
+/// The bits of `desc` marking mixed slots: bit 2s+1 set for slot s.
+fn mixedMask(desc: u64) u64 {
+    return desc & hi_bits & ~(desc << 1);
+}
+
+/// Number of mixed words a bitmap descriptor keeps in the pool.
+fn mixedCount(desc: u64) u64 {
+    return @popCount(mixedMask(desc));
+}
+
+/// Number of all-ones slots in a bitmap descriptor.
+fn onesCount(desc: u64) u64 {
+    return @popCount(desc & hi_bits & (desc << 1));
+}
+
+/// The 2-bit flag of slot `slot` in a bitmap descriptor.
+fn slotFlag(desc: u64, slot: u6) u2 {
+    return @truncate(desc >> (@as(u6, slot) * 2));
+}
+
+/// The flag a word gets in a bitmap descriptor.
+fn flagOf(word: u64) u64 {
+    if (word == 0) return 0b00;
+    if (word == std.math.maxInt(u64)) return 0b11;
+    return 0b10;
+}
+
+/// The shape of a window's contents.
+const Shape = union(enum) {
+    empty,
+    /// Bits [0, n) set and nothing else, 0 < n <= 2048.
+    prefix: u64,
+    mixed,
+};
+
+/// Classify a bitmap descriptor and its mixed words (in slot order).
+fn classify(desc: u64, mixed: []const u64) Shape {
+    if (desc == 0) return .empty;
+    const full_bits: u64 = @ctz(~desc);
+    const full_slots = full_bits / 2;
+    if (full_slots == 32) return .{ .prefix = window_bits };
+    const rest = desc >> @intCast(full_slots * 2);
+    if (rest == 0) return .{ .prefix = full_slots * 64 };
+    if (rest == 0b10) {
+        const w = mixed[0];
+        if (w & (w +% 1) == 0) return .{ .prefix = full_slots * 64 + @popCount(w) };
+    }
+    return .mixed;
+}
+
+/// Accumulates entries in ascending window order and emits them in the
+/// canonical form: no empty entry, a window holding only a prefix of its
+/// bits is a run, and a run ending on a window boundary absorbs a run that
+/// starts there.  Every bulk operation builds its result through this.
+const Builder = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    words: std.ArrayList(u64) = .empty,
+    run_start: u64 = 0,
+    run_len: u64 = 0,
+    card: u64 = 0,
+
+    fn deinit(b: *Builder, gpa: Allocator) void {
+        b.entries.deinit(gpa);
+        b.words.deinit(gpa);
+    }
+
+    /// Emit the pending run, if any.
+    fn flush(b: *Builder, gpa: Allocator) Error!void {
+        if (b.run_len == 0) return;
+        try b.entries.append(gpa, .{ .start = b.run_start, .desc = run_tag, .aux = b.run_len, .cum = b.card });
+        b.card += b.run_len;
+        b.run_len = 0;
+    }
+
+    /// Add the run [start, start + len); start is window-aligned and lies
+    /// past everything pushed so far.
+    fn pushRun(b: *Builder, gpa: Allocator, start: u64, len: u64) Error!void {
+        assert(start % window_bits == 0 and len > 0);
+        if (b.run_len > 0 and b.run_len % window_bits == 0 and b.run_start + b.run_len == start) {
+            b.run_len += len;
+            return;
+        }
+        try b.flush(gpa);
+        b.run_start = start;
+        b.run_len = len;
+    }
+
+    /// Add a bitmap window given as a descriptor plus its mixed words in
+    /// slot order.  The window lies past everything pushed so far.
+    fn pushDesc(b: *Builder, gpa: Allocator, start: u64, desc: u64, mixed: []const u64) Error!void {
+        switch (classify(desc, mixed)) {
+            .empty => {},
+            .prefix => |n| try b.pushRun(gpa, start, n),
+            .mixed => {
+                try b.flush(gpa);
+                try b.entries.ensureUnusedCapacity(gpa, 1);
+                try b.words.appendSlice(gpa, mixed);
+                b.entries.appendAssumeCapacity(.{ .start = start, .desc = desc, .aux = b.words.items.len - mixed.len, .cum = b.card });
+                b.card += onesCount(desc) * 64;
+                for (mixed) |w| b.card += @popCount(w);
+            },
+        }
+    }
+
+    /// Add a whole window of bits.
+    fn pushWindow(b: *Builder, gpa: Allocator, start: u64, w: *const Window) Error!void {
+        var desc: u64 = 0;
+        var mixed: [window_words]u64 = undefined;
+        var n: usize = 0;
+        for (w, 0..) |word, s| {
+            const f = flagOf(word);
+            desc |= f << @intCast(s * 2);
+            if (f == 0b10) {
+                mixed[n] = word;
+                n += 1;
+            }
+        }
+        try b.pushDesc(gpa, start, desc, mixed[0..n]);
+    }
+
+    fn finish(b: *Builder, gpa: Allocator) Error!void {
+        try b.flush(gpa);
+    }
+};
+
+/// A compressed set of u64 values in [0, 2^64 - 1).
+///
+/// Not thread-safe: concurrent reads of an unmodified map are safe, any
+/// mutation needs exclusive access.  The map owns its memory and must be
+/// released with `deinit` using the allocator given to `init`.
+pub const SparseMap = struct {
+    gpa: Allocator,
+    entries: std.MultiArrayList(Entry) = .empty,
+    words: std.ArrayList(u64) = .empty,
+    total: u64 = 0,
+
+    /// Create an empty map that allocates from `gpa`.  Does not allocate.
+    pub fn init(gpa: Allocator) SparseMap {
+        return .{ .gpa = gpa };
+    }
+
+    /// Release all memory.  The map must not be used afterwards.
+    pub fn deinit(self: *SparseMap) void {
+        self.entries.deinit(self.gpa);
+        self.words.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// Remove every member, keeping the allocated capacity.
+    pub fn clear(self: *SparseMap) void {
+        self.entries.clearRetainingCapacity();
+        self.words.clearRetainingCapacity();
+        self.total = 0;
+    }
+
+    /// True when the map has no members.  O(1).
+    pub fn isEmpty(self: *const SparseMap) bool {
+        return self.total == 0;
+    }
+
+    /// The number of members.  O(1).
+    pub fn cardinality(self: *const SparseMap) u64 {
+        return self.total;
+    }
+
+    fn entryAt(self: *const SparseMap, i: usize) Entry {
+        return self.entries.get(i);
+    }
+
+    /// Index of the last entry whose start is <= x, or null when every
+    /// entry starts above x.  O(log entries).
+    fn findEntry(self: *const SparseMap, x: u64) ?usize {
+        const starts = self.entries.items(.start);
+        var lo: usize = 0;
+        var hi: usize = starts.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (starts[mid] <= x) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else lo - 1;
+    }
+
+    /// The mixed words of bitmap entry `e`, in slot order.
+    fn mixedWords(self: *const SparseMap, e: Entry) []const u64 {
+        const n: usize = @intCast(mixedCount(e.desc));
+        const off: usize = @intCast(e.aux);
+        return self.words.items[off..][0..n];
+    }
+
+    /// Word `slot` of bitmap entry `e`.
+    fn slotWord(self: *const SparseMap, e: Entry, slot: u6) u64 {
+        return switch (slotFlag(e.desc, slot)) {
+            0b11 => std.math.maxInt(u64),
+            0b10 => blk: {
+                const below = mixedMask(e.desc) & ((@as(u64, 1) << (@as(u6, slot) * 2)) -% 1);
+                const pos: usize = @intCast(e.aux + @popCount(below));
+                break :blk self.words.items[pos];
+            },
+            else => 0,
+        };
+    }
+
+    /// The full contents of the window starting at `wstart`, which entry
+    /// `e` covers.
+    fn windowOf(self: *const SparseMap, e: Entry, wstart: u64) Window {
+        var w: Window = @splat(0);
+        if (e.isRun()) {
+            const end_rel = e.aux - (wstart - e.start);
+            const n: usize = @intCast(@min(end_rel, window_bits));
+            fillPrefix(&w, n);
+            return w;
+        }
+        for (0..window_words) |s| w[s] = self.slotWord(e, @intCast(s));
+        return w;
+    }
+
+    /// True when `x` is a member.  O(log entries).
+    pub fn contains(self: *const SparseMap, x: u64) bool {
+        const i = self.findEntry(x) orelse return false;
+        const e = self.entryAt(i);
+        const rel = x - e.start;
+        if (e.isRun()) return rel < e.aux;
+        if (rel >= window_bits) return false;
+        const word = self.slotWord(e, @intCast(rel >> 6));
+        return (word >> @intCast(rel & 63)) & 1 != 0;
+    }
+
+    /// Add `x`.  Returns true when it was not already a member.
+    /// Errors: OutOfRange for maxInt(u64), which is never a member (the
+    /// map is unchanged); OutOfMemory (the map is unchanged).
+    /// O(log entries) plus O(entries) to update the prefix sums.
+    pub fn add(self: *SparseMap, x: u64) AddError!bool {
+        if (x > max_member) return error.OutOfRange;
+        if (self.contains(x)) return false;
+        try self.setBit(x, true);
+        return true;
+    }
+
+    /// Remove `x`.  Returns true when it was a member.  Removing from the
+    /// middle of a run splits the run and can allocate; on OutOfMemory the
+    /// map is unchanged.  O(log entries) plus O(entries).
+    pub fn remove(self: *SparseMap, x: u64) Error!bool {
+        if (!self.contains(x)) return false;
+        try self.setBit(x, false);
+        return true;
+    }
+
+    /// Flip bit `x` to `value`; the caller has checked it differs.
+    fn setBit(self: *SparseMap, x: u64, value: bool) Error!void {
+        const wstart = x & ~(window_bits - 1);
+        const rel: usize = @intCast(x - wstart);
+        var w: Window = @splat(0);
+        if (self.findEntry(x)) |i| {
+            const e = self.entryAt(i);
+            if (e.lastWindow() >= (x >> 11)) w = self.windowOf(e, wstart);
+        }
+        const bit = @as(u64, 1) << @intCast(rel & 63);
+        if (value) w[rel >> 6] |= bit else w[rel >> 6] &= ~bit;
+        try self.replaceWindow(wstart, &w);
+    }
+
+    /// Replace the contents of the window starting at `wstart` with `w`,
+    /// re-canonicalizing it together with its neighbours.  On OutOfMemory
+    /// the map is unchanged.
+    fn replaceWindow(self: *SparseMap, wstart: u64, w: *const Window) Error!void {
+        const win = wstart >> 11;
+        const n = self.entries.len;
+        // The entry covering the window, or the insertion point.
+        var k: usize = 0;
+        var covered = false;
+        if (self.findEntry(wstart + (window_bits - 1))) |i| {
+            if (self.entryAt(i).lastWindow() >= win) {
+                k = i;
+                covered = true;
+            } else k = i + 1;
+        }
+        const lo = if (k > 0) k - 1 else 0;
+        const hi = @min(n, k + @as(usize, if (covered) 2 else 1));
+
+        var b: Builder = .{};
+        defer b.deinit(self.gpa);
+        var placed = false;
+        for (lo..hi) |i| {
+            const e = self.entryAt(i);
+            if (covered and i == k) {
+                if (e.isRun() and e.start < wstart) try b.pushRun(self.gpa, e.start, wstart - e.start);
+                try b.pushWindow(self.gpa, wstart, w);
+                if (e.isRun() and e.lastWindow() > win) {
+                    const next = wstart + window_bits;
+                    try b.pushRun(self.gpa, next, e.aux - (next - e.start));
+                }
+                placed = true;
+                continue;
+            }
+            if (!placed and e.start > wstart) {
+                try b.pushWindow(self.gpa, wstart, w);
+                placed = true;
+            }
+            try self.pushEntry(&b, e);
+        }
+        if (!placed) try b.pushWindow(self.gpa, wstart, w);
+        try b.finish(self.gpa);
+        try self.splice(lo, hi, &b);
+    }
+
+    /// Feed an existing canonical entry to a builder.
+    fn pushEntry(self: *const SparseMap, b: *Builder, e: Entry) Error!void {
+        if (e.isRun()) return b.pushRun(self.gpa, e.start, e.aux);
+        try b.pushDesc(self.gpa, e.start, e.desc, self.mixedWords(e));
+    }
+
+    /// Replace entries [lo, hi) with the builder's output, moving the word
+    /// pool and fixing the word offsets and prefix sums of every later
+    /// entry.  Reserves all memory first, so OutOfMemory changes nothing.
+    fn splice(self: *SparseMap, lo: usize, hi: usize, b: *const Builder) Error!void {
+        const old_n = self.entries.len;
+        const new_n = old_n - (hi - lo) + b.entries.items.len;
+        try self.entries.ensureTotalCapacity(self.gpa, new_n);
+        const w_lo = self.wordOffsetAt(lo);
+        const w_hi = self.wordOffsetAt(hi);
+        try self.words.ensureUnusedCapacity(self.gpa, b.words.items.len);
+        self.words.replaceRangeAssumeCapacity(w_lo, w_hi - w_lo, b.words.items);
+
+        const cum_lo = if (lo < old_n) self.entries.items(.cum)[lo] else self.total;
+        const cum_hi = if (hi < old_n) self.entries.items(.cum)[hi] else self.total;
+        const card_delta = b.card -% (cum_hi - cum_lo);
+        const word_delta = @as(u64, b.words.items.len) -% @as(u64, w_hi - w_lo);
+
+        // Move the tail, then write the new entries.
+        const tail = old_n - hi;
+        const dst = lo + b.entries.items.len;
+        if (new_n > old_n) {
+            self.entries.len = new_n;
+            const s = self.entries.slice();
+            inline for (.{ .start, .desc, .aux, .cum }) |f| {
+                const items = s.items(f);
+                std.mem.copyBackwards(u64, items[dst..][0..tail], items[hi..][0..tail]);
+            }
+        } else if (new_n < old_n) {
+            const s = self.entries.slice();
+            inline for (.{ .start, .desc, .aux, .cum }) |f| {
+                const items = s.items(f);
+                std.mem.copyForwards(u64, items[dst..][0..tail], items[hi..][0..tail]);
+            }
+            self.entries.len = new_n;
+        }
+        var s = self.entries.slice();
+        for (b.entries.items, lo..) |e, i| {
+            var ne = e;
+            if (!ne.isRun()) ne.aux += w_lo;
+            ne.cum += cum_lo;
+            s.set(i, ne);
+        }
+        const desc = s.items(.desc);
+        const aux = s.items(.aux);
+        const cum = s.items(.cum);
+        for (lo + b.entries.items.len..new_n) |i| {
+            cum[i] +%= card_delta;
+            if (desc[i] != run_tag) aux[i] +%= word_delta;
+        }
+        self.total +%= card_delta;
+    }
+
+    /// Word-pool offset where entry `i`'s mixed words begin (or would
+    /// begin, for i == len or a run).
+    fn wordOffsetAt(self: *const SparseMap, i: usize) usize {
+        const desc = self.entries.items(.desc);
+        const aux = self.entries.items(.aux);
+        var j = i;
+        while (j < desc.len) : (j += 1) {
+            if (desc[j] != run_tag) return @intCast(aux[j]);
+        }
+        return self.words.items.len;
+    }
+
+    /// Check every structural invariant; used by the tests and after
+    /// decoding.  Returns false on the first violation.
+    pub fn validate(self: *const SparseMap) bool {
+        var b: Builder = .{};
+        defer b.deinit(self.gpa);
+        var words: usize = 0;
+        var card: u64 = 0;
+        var prev_last: ?u64 = null;
+        for (0..self.entries.len) |i| {
+            const e = self.entryAt(i);
+            if (e.start % window_bits != 0) return false;
+            if (prev_last) |p| if ((e.start >> 11) <= p) return false;
+            if (e.cum != card) return false;
+            if (e.isRun()) {
+                if (e.aux == 0) return false;
+                if (e.aux - 1 > max_member - e.start) return false;
+                // A run must not be extendable by the next entry.
+                card += e.aux;
+            } else {
+                if (e.desc & lo_bits & ~(e.desc >> 1) != 0) return false; // flag 01
+                if (e.aux != words) return false;
+                const mixed = self.mixedWords(e);
+                for (mixed) |m| if (m == 0 or m == std.math.maxInt(u64)) return false;
+                if (classify(e.desc, mixed) != .mixed) return false;
+                // Bit 2^64 - 1 is never a member.
+                if (e.start == top_window and self.slotWord(e, 31) >> 63 != 0) return false;
+                words += mixed.len;
+                card += onesCount(e.desc) * 64;
+                for (mixed) |m| card += @popCount(m);
+            }
+            if (i > 0) {
+                const p = self.entryAt(i - 1);
+                // Two runs that could merge are not canonical.
+                if (p.isRun() and e.isRun() and p.aux % window_bits == 0 and p.start + p.aux == e.start) return false;
+            }
+            prev_last = e.lastWindow();
+        }
+        return words == self.words.items.len and card == self.total;
+    }
+};
+
+/// Set bits [0, n) of `w`, n <= 2048.
+fn fillPrefix(w: *Window, n: usize) void {
+    const full = n / 64;
+    for (w[0..full]) |*x| x.* = std.math.maxInt(u64);
+    if (n % 64 != 0) w[full] = (@as(u64, 1) << @intCast(n % 64)) - 1;
+}
+
+test {
+    _ = @import("tests.zig");
+}
