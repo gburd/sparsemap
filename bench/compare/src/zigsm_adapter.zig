@@ -1,16 +1,17 @@
-//! Adapter for the Zig sparsemap port (WP-Z), written against the API its
-//! brief names: `SparseMap.init(gpa)`, `deinit`, `add`, `addRange`,
-//! `remove`, `contains`, `cardinality`, `rank(x)` (members < x),
-//! `select(n, true)` (?u64), `nextMember`, `iterator().next()`,
-//! `union`/`intersection`/`difference` (allocating) and the fused
-//! `unionCardinality`/`intersectionCardinality`/`differenceCardinality`,
+//! Adapter for the Zig sparsemap port (WP-Z).  Written against the port's
+//! API as it stands: `SparseMap.init(gpa)`, `deinit`, `add`, `addRange`,
+//! `remove`, `contains`, `cardinality`, `clone(gpa)`, the allocating
+//! `unionOf`/`intersectionOf`/`differenceOf(gpa, a, b)` and the fused
+//! `unionCardinality`/`intersectionCardinality`/`differenceCardinality(a,
+//! b)`; and against what its brief promises next: `rank(x)` (members <
+//! x), `select(n, true)` (?u64), `nextMember`, `iterator().next()`,
 //! `serializedSize`, `serialize(slice)`, `deserialize(gpa, bytes)`.
 //!
 //! The port is being written while this harness is, so every call is
 //! wired only when the port declares it (`@hasDecl`), and a row whose
 //! call is missing prints n/a for the port instead of failing the build.
-//! Where a declared signature differs from the brief, the compile error
-//! points here, which is where it gets fixed.
+//! Where a declared signature differs, the compile error points here,
+//! which is where it gets fixed.
 
 const std = @import("std");
 const data = @import("data.zig");
@@ -27,8 +28,8 @@ pub fn Adapter(comptime mod: type) type {
         pub const has_iter = @hasDecl(SM, "iterator");
         pub const has_fused = @hasDecl(SM, "unionCardinality") and
             @hasDecl(SM, "intersectionCardinality") and @hasDecl(SM, "differenceCardinality");
-        pub const has_setops = @hasDecl(SM, "union") and @hasDecl(SM, "intersection") and
-            @hasDecl(SM, "difference");
+        pub const has_setops = @hasDecl(SM, "unionOf") and @hasDecl(SM, "intersectionOf") and
+            @hasDecl(SM, "differenceOf");
         pub const has_serialize = @hasDecl(SM, "serialize") and @hasDecl(SM, "serializedSize") and
             (@hasDecl(mod, "deserialize") or @hasDecl(SM, "deserialize"));
         pub const has_clone = @hasDecl(SM, "clone");
@@ -106,13 +107,13 @@ pub fn Adapter(comptime mod: type) type {
         }
 
         pub fn unionCard(a: *const Self, b: *const Self) u64 {
-            return a.m.unionCardinality(&b.m);
+            return SM.unionCardinality(&a.m, &b.m);
         }
         pub fn interCard(a: *const Self, b: *const Self) u64 {
-            return a.m.intersectionCardinality(&b.m);
+            return SM.intersectionCardinality(&a.m, &b.m);
         }
         pub fn diffCard(a: *const Self, b: *const Self) u64 {
-            return a.m.differenceCardinality(&b.m);
+            return SM.differenceCardinality(&a.m, &b.m);
         }
 
         fn resultCard(r: anytype) u64 {
@@ -121,13 +122,13 @@ pub fn Adapter(comptime mod: type) type {
             return m.cardinality();
         }
         pub fn unionOf(a: *const Self, b: *const Self) u64 {
-            return resultCard(a.m.@"union"(mem.allocator(), &b.m));
+            return resultCard(SM.unionOf(mem.allocator(), &a.m, &b.m));
         }
         pub fn interOf(a: *const Self, b: *const Self) u64 {
-            return resultCard(a.m.intersection(mem.allocator(), &b.m));
+            return resultCard(SM.intersectionOf(mem.allocator(), &a.m, &b.m));
         }
         pub fn diffOf(a: *const Self, b: *const Self) u64 {
-            return resultCard(a.m.difference(mem.allocator(), &b.m));
+            return resultCard(SM.differenceOf(mem.allocator(), &a.m, &b.m));
         }
 
         pub fn serializedSize(self: *const Self) usize {
@@ -141,7 +142,7 @@ pub fn Adapter(comptime mod: type) type {
         }
 
         pub fn clone(self: *const Self) error{ OutOfMemory, BuildFailed }!Self {
-            return .{ .m = try self.m.clone() };
+            return .{ .m = try self.m.clone(mem.allocator()) };
         }
 
         pub fn openCard(bytes: []const u8) u64 {
