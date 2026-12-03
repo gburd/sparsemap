@@ -35,23 +35,29 @@ pub const Op = enum {
     /// Build every set from its sorted members (sm_add_many_grow or
     /// sm_add_range, fromSortedList, add_many, ...): ns per member.
     build_sorted,
-    /// Build from a shuffled sample of set 0 (up to `random_sample`
+    /// Build from a shuffled sample of the primary set (up to `random_sample`
     /// members), one insert at a time: ns per insert.
     build_random,
-    /// Point queries on set 0, ns per query.  rank(x) counts members < x;
+    /// Point queries on the primary set (the largest), ns per query.  rank(x) counts members < x;
     /// select(k) is the k-th member, 0-based, k = query mod cardinality;
     /// next(x) is the smallest member >= x.
     contains_rand,
+    /// contains on members only (the k-th member, k = query mod card).
+    contains_hit,
     contains_asc,
     rank,
     select,
     next,
-    /// sm_locator_build + free over set 0 (the +loc variants only): ns per
+    /// sm_locator_build + free over the primary set (the +loc variants only): ns per
     /// build.
     locator_build,
-    /// Visit every member of every set: ns per member.
+    /// Visit every member of every set: ns per member.  C uses sm_scan,
+    /// zroar and CRoaring their iterators.
     iterate,
-    /// Cardinality of every set: ns per set.
+    /// Cardinality of every set: ns per set.  Note that C sparsemap and
+    /// the Zig port cache the count, so repeated calls are O(1) there,
+    /// while zroar sums its container headers (O(keys)) and CRoaring walks
+    /// its containers.
     cardinality,
     /// Pairwise over successive sets (i, i + 1): ns per pair.  The *_card
     /// rows count without building a result.
@@ -61,8 +67,8 @@ pub const Op = enum {
     union_,
     inter,
     diff,
-    /// Remove `remove_count` members (and misses) from a fresh copy of set
-    /// 0; the copy is made and freed outside the timing.  ns per remove.
+    /// Remove `remove_count` members (and misses) from a fresh copy of the
+    /// primary set; the copy is made and freed outside the timing.  ns per remove.
     remove,
     /// Serialize every set into a preallocated buffer: ns per set.
     serialize,
@@ -112,7 +118,13 @@ const Sample = struct { ops: u64, sink: u64, excluded_ns: u64 = 0 };
 /// Inputs every implementation shares.
 const Shared = struct {
     ds: *const data.Dataset,
+    /// The set the single-map rows use: the largest one (for realdata,
+    /// whose files range from a handful of members to hundreds of
+    /// thousands).
+    primary: usize,
     sorted_q: []u64,
+    /// hits[i] is the member of the primary set at rank queries[i] mod card.
+    hits: []u64,
     random_order: []u64,
     remove_vals: []u64,
     total_card: u64,
@@ -140,7 +152,7 @@ const States = blk: {
 fn supports(comptime T: type, comptime op: Op) bool {
     const f = impls.flag;
     if (T.locator) return switch (op) {
-        .contains_rand, .contains_asc, .rank, .select, .next, .locator_build, .size_memory => true,
+        .contains_rand, .contains_hit, .contains_asc, .rank, .select, .next, .locator_build, .size_memory => true,
         else => false,
     };
     return switch (op) {
@@ -163,6 +175,7 @@ pub fn runDataset(ctx: Ctx) !void {
     var sh = try makeShared(gpa, ds);
     defer {
         gpa.free(sh.sorted_q);
+        gpa.free(sh.hits);
         gpa.free(sh.random_order);
         gpa.free(sh.remove_vals);
     }
@@ -183,12 +196,19 @@ pub fn runDataset(ctx: Ctx) !void {
 }
 
 fn makeShared(gpa: std.mem.Allocator, ds: *const data.Dataset) !Shared {
-    const set0 = ds.sets[0];
+    var primary: usize = 0;
+    for (ds.sets, 0..) |s, i| {
+        if (s.cardinality() > ds.sets[primary].cardinality()) primary = i;
+    }
+    const set0 = ds.sets[primary];
     const card0 = set0.cardinality();
     if (card0 == 0) return error.EmptyDataset;
     const sorted_q = try gpa.dupe(u64, ds.queries);
     errdefer gpa.free(sorted_q);
     std.mem.sort(u64, sorted_q, {}, std.sort.asc(u64));
+    const hits = try gpa.alloc(u64, ds.queries.len);
+    errdefer gpa.free(hits);
+    for (hits, ds.queries) |*h, q| h.* = set0.member(q % card0);
 
     // A random sample of set 0's members, shuffled (fixed seed).
     var prng = std.Random.DefaultPrng.init(0x5EED_00FF);
@@ -213,7 +233,7 @@ fn makeShared(gpa: std.mem.Allocator, ds: *const data.Dataset) !Shared {
     }
     var total: u64 = 0;
     for (ds.sets) |s| total += s.cardinality();
-    return .{ .ds = ds, .sorted_q = sorted_q, .random_order = order, .remove_vals = rm, .total_card = total };
+    return .{ .ds = ds, .primary = primary, .sorted_q = sorted_q, .hits = hits, .random_order = order, .remove_vals = rm, .total_card = total };
 }
 
 /// Builds T's map for every set with heap accounting on, then its
@@ -283,9 +303,9 @@ fn mix(sum: u64, i: u64, answer: u64) u64 {
 /// the timed call number.
 fn call(comptime T: type, comptime op: Op, st: *State(T), sh: *const Shared, io: std.Io, phase: ?u64) Sample {
     const ds = sh.ds;
-    const m0 = &st.maps[0];
+    const m0 = &st.maps[sh.primary];
     switch (op) {
-        .contains_rand, .contains_asc, .rank, .select, .next => {
+        .contains_rand, .contains_hit, .contains_asc, .rank, .select, .next => {
             const qs = if (op == .contains_asc) sh.sorted_q else ds.queries;
             const n: usize = if (phase == null) @min(verify_queries, qs.len) else batch;
             const start: u64 = if (phase) |k| verify_queries + k * batch else 0;
@@ -296,6 +316,7 @@ fn call(comptime T: type, comptime op: Op, st: *State(T), sh: *const Shared, io:
                 const q = qs[qi];
                 const a: u64 = switch (op) {
                     .contains_rand => @intFromBool(m0.contains(q)),
+                    .contains_hit => @intFromBool(m0.contains(sh.hits[qi])),
                     .contains_asc => if (@hasDecl(T, "AscState") and T.AscState != void)
                         @intFromBool(m0.containsAsc(&st.asc, q))
                     else
@@ -375,7 +396,7 @@ fn buildCall(comptime T: type, comptime op: Op, sh: *const Shared) Sample {
             m.deinit();
         }
     } else {
-        var m = T.buildRandomOrder(sh.ds.sets[0], sh.random_order) catch @panic("build failed");
+        var m = T.buildRandomOrder(sh.ds.sets[sh.primary], sh.random_order) catch @panic("build failed");
         sum = m.cardinality();
         ops = sh.random_order.len;
         m.deinit();
@@ -386,7 +407,7 @@ fn buildCall(comptime T: type, comptime op: Op, sh: *const Shared) Sample {
 /// The copy and its release are kept out of the timing.
 fn removeCall(comptime T: type, st: *State(T), sh: *const Shared, io: std.Io) Sample {
     const t0 = now(io);
-    var m = st.maps[0].clone() catch @panic("clone failed");
+    var m = st.maps[sh.primary].clone() catch @panic("clone failed");
     const copy_ns = since(io, t0);
     var removed: u64 = 0;
     for (sh.remove_vals) |x| removed += @intFromBool(m.remove(x));
@@ -491,7 +512,7 @@ fn timeOne(
         std.mem.doNotOptimizeAway(sink);
     }
     const ns = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(@max(ops, 1)));
-    try ctx.out.print("{s}\t{s}\t{s}\t{d:.3}\t{d}\t{d}\n", .{ ctx.ds.name, op.label(), T.name, ns, bytes, v.checksum });
+    try ctx.out.print("{s}\t{s}\t{s}\t{f}\t{d}\t{d}\n", .{ ctx.ds.name, op.label(), T.name, round4(ns), bytes, v.checksum });
 }
 
 fn sizeRow(ctx: Ctx, comptime op: Op, sh: *const Shared, states: *States) !void {
@@ -504,13 +525,39 @@ fn sizeRow(ctx: Ctx, comptime op: Op, sh: *const Shared, states: *States) !void 
                 else
                     @floatFromInt(st.ser_bytes);
                 const per = b / @as(f64, @floatFromInt(sh.total_card));
-                try ctx.out.print("{s}\t{s}\t{s}\t{d:.4}\t{d:.0}\t{d}\n", .{ ctx.ds.name, op.label(), T.name, per, b, sh.total_card });
+                try ctx.out.print("{s}\t{s}\t{s}\t{f}\t{d:.0}\t{d}\n", .{ ctx.ds.name, op.label(), T.name, round4(per), b, sh.total_card });
             } else {
                 try ctx.out.print("{s}\t{s}\t{s}\tn/a\t-\t-\n", .{ ctx.ds.name, op.label(), T.name });
             }
         }
     }
     try ctx.out.flush();
+}
+
+/// Prints `x` with 4 significant digits: fixed point from 0.001 up,
+/// scientific below, so tiny per-member values (a 2^31-bit run costs C
+/// sparsemap a few bytes in total) keep their digits.
+const Sig4 = struct {
+    x: f64,
+    pub fn format(self: Sig4, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const x = self.x;
+        if (x == 0) return w.writeAll("0");
+        if (@abs(x) < 0.001) return w.print("{e:.3}", .{x});
+        const digits: i32 = @intFromFloat(@floor(std.math.log10(@abs(x))));
+        const decimals: usize = @intCast(@max(0, 3 - digits));
+        return w.printFloat(x, .{ .mode = .decimal, .precision = decimals });
+    }
+};
+
+fn round4(x: f64) Sig4 {
+    return .{ .x = x };
+}
+
+test round4 {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1235", try std.fmt.bufPrint(&buf, "{f}", .{round4(1234.56)}));
+    try std.testing.expectEqualStrings("77.35", try std.fmt.bufPrint(&buf, "{f}", .{round4(77.35000000000001)}));
+    try std.testing.expectEqualStrings("3.353e-8", try std.fmt.bufPrint(&buf, "{f}", .{round4(3.3527e-8)}));
 }
 
 test mix {

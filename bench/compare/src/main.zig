@@ -92,8 +92,10 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         defer ds.deinit(gpa);
-        try out.print("# dataset {s} sets {d} card0 {d} queries {d}\n", .{
-            ds.name, ds.sets.len, ds.sets[0].cardinality(), ds.queries.len,
+        var total: u64 = 0;
+        for (ds.sets) |s| total += s.cardinality();
+        try out.print("# dataset {s} sets {d} members {d} queries {d}\n", .{
+            ds.name, ds.sets.len, total, ds.queries.len,
         });
         try out.flush();
         try rows.runDataset(.{ .io = io, .gpa = gpa, .ds = &ds, .opts = opts, .out = out });

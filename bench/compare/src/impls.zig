@@ -128,7 +128,7 @@ fn CSparsemap(comptime prefix: []const u8, comptime label: []const u8, comptime 
         }
 
         /// Builds and frees one locator over this map (the +loc variants'
-        /// locator_build row).
+        /// locator_build row).  Only the +loc variants run it.
         pub fn locatorBuildFree(self: *const Self) u64 {
             const loc = C.locator_build(self.map) orelse return 0;
             C.locator_free(loc);
