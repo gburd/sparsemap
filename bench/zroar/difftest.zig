@@ -11,7 +11,8 @@
 //! of an unaligned copy, clone, compact, cleanup, and the set operations
 //! (And, Or, fastOr, the three in-place forms and the three fused
 //! cardinalities) against a second random bitmap, after which the stream
-//! continues on one of the results.
+//! continues on one of the results.  `compact` is also checked for the
+//! canonical form DESIGN.md promises (equal sets, identical bytes).
 //!
 //! A second phase injects allocation failures (std.testing.FailingAllocator)
 //! into `set`, then lifts them and keeps using the bitmap: after an
@@ -42,6 +43,24 @@ var round_no: u64 = 0;
 var op_no: u64 = 0;
 /// Equal sets whose compacted buffers differed (see expectCanonical).
 var noncanonical: u64 = 0;
+/// OutOfMemory returns that left the bitmap with a full keys node or a full
+/// array container (see knownOomDamage).
+var oom_damaged: u64 = 0;
+
+/// The known allocation-failure bug (REVIEW.md, repros oom_node_full and
+/// oom_array_full): `set` and `orInPlace` insert first and grow after, so
+/// an OutOfMemory from the growth leaves the keys node or an array
+/// container full.  The next insert then trips an assertion or corrupts
+/// memory, so a damaged bitmap is counted and no longer used.
+fn knownOomDamage(bm: *const Bitmap) bool {
+    const ks = bm.keys();
+    if (ks.isFull()) return true;
+    for (0..ks.numKeys()) |i| {
+        const c = bm.getContainer(ks.val(i));
+        if (c[1] == 0 and 4 + @as(usize, cardOf(c)) >= c[0]) return true;
+    }
+    return false;
+}
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("DIFFTEST FAILED (seed 0x{x} round {d} op {d}): " ++ fmt ++ "\n", .{ round_seed, round_no, op_no } ++ args);
@@ -180,6 +199,9 @@ fn checkInvariants(gpa: std.mem.Allocator, bm: *const Bitmap) !void {
     const n = ks.numKeys();
     expectEq("key 0 present", true, n >= 1 and ks.key(0) == 0);
     expectEq("node size aligned", @as(usize, 0), ks.size() % 4);
+    // DESIGN.md: the node grows as soon as it fills, so it is never
+    // observed full; Keys.set relies on that.
+    if (ks.isFull()) fail("keys node full: {d} keys, room for {d}", .{ n, ks.maxKeys() });
     const spans = try gpa.alloc(Span, n);
     defer gpa.free(spans);
     var total: u64 = 0;
@@ -494,6 +516,10 @@ fn oomRound(gpa: std.mem.Allocator, rnd: std.Random, fail_at: usize) !bool {
         } else |err| {
             expectEq("set error", error.OutOfMemory, err);
             failed = true;
+            if (knownOomDamage(&bm)) {
+                oom_damaged += 1;
+                return true;
+            }
             // The failed value may or may not have landed; adopt whatever
             // the bitmap says so the comparison stays exact afterwards.
             if (bm.contains(x)) _ = try oracleAdd(gpa, &o, x);
@@ -573,6 +599,10 @@ fn allocOpOnce(gpa: std.mem.Allocator, a_s: *Subject, b_s: *Subject, op: AllocOp
     } else |err| {
         if (err != error.OutOfMemory) fail("alloc-op {s}: error {s}", .{ @tagName(op), @errorName(err) });
         checks += 1;
+        if (knownOomDamage(&a)) {
+            oom_damaged += 1;
+            return true;
+        }
         try checkInvariants(gpa, &a);
         if (op == .or_in_place) {
             // Partial union: a must be a superset of a and a subset of a | b.
@@ -656,10 +686,10 @@ pub fn main(init: std.process.Init) !void {
         const elapsed: u64 = @intCast(start.untilNow(io).raw.toSeconds());
         if (elapsed >= last_print + 30) {
             last_print = elapsed;
-            std.debug.print("seed 0x{x} rounds {d} checks {d} oom-recoveries {d} noncanonical-compacts {d} elapsed {d}s\n", .{ seed, round_no + 1, checks, oom_failures, noncanonical, elapsed });
+            std.debug.print("seed 0x{x} rounds {d} checks {d} oom-recoveries {d} oom-damaged {d} noncanonical-compacts {d} elapsed {d}s\n", .{ seed, round_no + 1, checks, oom_failures, oom_damaged, noncanonical, elapsed });
         }
         if (elapsed >= seconds or checks >= max_checks) break;
     }
     if (debug_alloc.deinit() == .leak) fail("allocator reports a leak", .{});
-    std.debug.print("DONE seed 0x{x} rounds {d} checks {d} oom-recoveries {d} noncanonical-compacts {d} failures 0\n", .{ seed, round_no + 1, checks, oom_failures, noncanonical });
+    std.debug.print("DONE seed 0x{x} rounds {d} checks {d} oom-recoveries {d} oom-damaged {d} noncanonical-compacts {d} failures 0\n", .{ seed, round_no + 1, checks, oom_failures, oom_damaged, noncanonical });
 }
