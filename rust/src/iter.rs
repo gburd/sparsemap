@@ -42,9 +42,10 @@ impl<'a> Iter<'a> {
             Some((&base, Chunk::Run(n))) => {
                 self.cur = Some(Cursor::Run {
                     next: base,
-                    // n*CHUNK_BITS fits in u64 (n < 2^32); the `-1`
+                    // n*CHUNK_BITS fits in u64 (a run never reaches bit 2^64 - 1,
+                    // which is not a member, so n < 2^53); the `-1`
                     // groups so `base + span - 1` never reaches 2^64.
-                    last: base + (u64::from(*n) * CHUNK_BITS - 1),
+                    last: base + (*n * CHUNK_BITS - 1),
                     done: false,
                 });
                 true

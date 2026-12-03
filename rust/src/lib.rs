@@ -122,7 +122,7 @@ const fn window_offset(idx: u64) -> usize {
 enum Chunk {
     /// `count` consecutive entirely-set windows beginning at the key,
     /// covering `count * 2048` bits.  `count >= 1`.
-    Run(u32),
+    Run(u64),
     /// A single window stored as 32 words, least-significant word first;
     /// within a word, bit `b` is `1 << b`.
     Dense(Box<[u64; WORDS_PER_CHUNK]>),
@@ -133,7 +133,7 @@ impl Chunk {
     #[inline]
     fn count(&self) -> u64 {
         match self {
-            Chunk::Run(n) => u64::from(*n) * CHUNK_BITS,
+            Chunk::Run(n) => *n * CHUNK_BITS,
             Chunk::Dense(w) => w.iter().map(|x| u64::from(x.count_ones())).sum(),
         }
     }
@@ -198,7 +198,7 @@ impl SparseMap {
                 // `idx >= base` (floor entry), so compare offsets to
                 // avoid overflowing at the top of the universe where
                 // `base + n*CHUNK_BITS` would reach 2^64.
-                Chunk::Run(n) => idx - base < u64::from(*n) * CHUNK_BITS,
+                Chunk::Run(n) => idx - base < *n * CHUNK_BITS,
                 Chunk::Dense(w) => {
                     base == window_base(idx) && {
                         let o = window_offset(idx);
@@ -226,7 +226,7 @@ impl SparseMap {
 
         // Already covered by a run?
         if let Some((&rbase, Chunk::Run(n))) = self.chunks.range(..=idx).next_back() {
-            if idx - rbase < u64::from(*n) * CHUNK_BITS {
+            if idx - rbase < *n * CHUNK_BITS {
                 return false;
             }
         }
@@ -262,7 +262,7 @@ impl SparseMap {
 
         // Is idx inside a run?  (The covering chunk is the floor entry.)
         if let Some((&rbase, Chunk::Run(n))) = self.chunks.range(..=idx).next_back() {
-            let n = u64::from(*n);
+            let n = *n;
             if idx - rbase < n * CHUNK_BITS {
                 self.split_run(rbase, n, base, idx);
                 return true;
@@ -294,7 +294,7 @@ impl SparseMap {
 
         let lead = (wbase - rbase) / CHUNK_BITS;
         if lead > 0 {
-            self.chunks.insert(rbase, Chunk::Run(lead as u32));
+            self.chunks.insert(rbase, Chunk::Run(lead));
         }
 
         // The opened window: all bits set except idx.
@@ -305,8 +305,7 @@ impl SparseMap {
 
         let trail = n - lead - 1;
         if trail > 0 {
-            self.chunks
-                .insert(wbase + CHUNK_BITS, Chunk::Run(trail as u32));
+            self.chunks.insert(wbase + CHUNK_BITS, Chunk::Run(trail));
         }
     }
 
@@ -315,7 +314,7 @@ impl SparseMap {
     fn coalesce_runs(&mut self, base: u64) {
         // Merge with the next run if it starts where this one ends.
         let this_count = match self.chunks.get(&base) {
-            Some(Chunk::Run(n)) => u64::from(*n),
+            Some(Chunk::Run(n)) => *n,
             _ => return,
         };
         // A run touching the top of the universe ends at 2^64, which is
@@ -323,23 +322,22 @@ impl SparseMap {
         // non-overflowing end is a precondition for a merge.
         if let Some(next_base) = base.checked_add(this_count * CHUNK_BITS) {
             if let Some(Chunk::Run(nn)) = self.chunks.get(&next_base) {
-                let merged = this_count + u64::from(*nn);
+                let merged = this_count + *nn;
                 self.chunks.remove(&next_base);
-                self.chunks.insert(base, Chunk::Run(merged as u32));
+                self.chunks.insert(base, Chunk::Run(merged));
             }
         }
 
         // Merge with the previous run if it ends where this one starts.
         if let Some((&pbase, Chunk::Run(pn))) = self.chunks.range(..base).next_back() {
-            let pn = u64::from(*pn);
+            let pn = *pn;
             if pbase.checked_add(pn * CHUNK_BITS) == Some(base) {
                 let this_count = match self.chunks.get(&base) {
-                    Some(Chunk::Run(n)) => u64::from(*n),
+                    Some(Chunk::Run(n)) => *n,
                     _ => return,
                 };
                 self.chunks.remove(&base);
-                self.chunks
-                    .insert(pbase, Chunk::Run((pn + this_count) as u32));
+                self.chunks.insert(pbase, Chunk::Run(pn + this_count));
             }
         }
     }
@@ -361,7 +359,7 @@ impl SparseMap {
         Some(match chunk {
             // Group the `-1` so a run touching the top of the universe
             // (end == 2^64) yields u64::MAX without overflowing.
-            Chunk::Run(n) => base + (u64::from(*n) * CHUNK_BITS - 1),
+            Chunk::Run(n) => base + (*n * CHUNK_BITS - 1),
             Chunk::Dense(w) => base + dense_last_set(w).expect("dense never empty"),
         })
     }
@@ -382,7 +380,7 @@ impl SparseMap {
                 Chunk::Run(n) => {
                     // `base < idx` (loop breaks otherwise); compare the
                     // in-run offset against the span to avoid overflow.
-                    let span = u64::from(*n) * CHUNK_BITS;
+                    let span = *n * CHUNK_BITS;
                     total += (idx - base).min(span);
                 }
                 Chunk::Dense(w) => {
@@ -439,7 +437,7 @@ impl SparseMap {
     /// is not covered by an enclosing run.
     fn window_is_empty(&self, base: u64) -> bool {
         match self.chunks.range(..=base).next_back() {
-            Some((&rb, Chunk::Run(n))) => base - rb >= u64::from(*n) * CHUNK_BITS,
+            Some((&rb, Chunk::Run(n))) => base - rb >= *n * CHUNK_BITS,
             Some((&b2, Chunk::Dense(_))) => b2 != base,
             None => true,
         }

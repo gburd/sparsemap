@@ -40,7 +40,7 @@ impl<'a> Cursor<'a> {
         match self.iter.next() {
             Some((&base, Chunk::Run(n))) => {
                 self.base = base;
-                self.remaining = u64::from(*n);
+                self.remaining = *n;
                 self.win = Some(Win::Ones);
             }
             Some((&base, Chunk::Dense(w))) => {
@@ -95,8 +95,7 @@ impl Builder {
 
     fn flush_run(&mut self) {
         if self.run_len > 0 {
-            self.chunks
-                .insert(self.run_base, Chunk::Run(self.run_len as u32));
+            self.chunks.insert(self.run_base, Chunk::Run(self.run_len));
             self.run_len = 0;
         }
     }

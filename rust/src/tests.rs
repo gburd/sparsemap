@@ -432,3 +432,47 @@ impl core::hash::Hasher for FnvHasher {
         self.0 = h;
     }
 }
+
+/// A run of 2^32 or more windows (2^43 bits) keeps its full length.
+/// The window count was a `u32`, so such a run wrapped to a short or
+/// empty run: a valid C stream for `sm_add_range(m, 0, 1 << 43)` was
+/// rejected as corrupt, and the union of two 2^31-window runs lost
+/// every bit.
+#[test]
+fn runs_of_2_pow_32_windows_keep_their_length() {
+    let half: u64 = 1 << 42; // 2^31 windows
+    let mut a = SparseMap::new();
+    a.chunks.insert(0, Chunk::Run(half / CHUNK_BITS));
+    let mut b = SparseMap::new();
+    b.chunks.insert(half, Chunk::Run(half / CHUNK_BITS));
+
+    // Union merges the two runs into one of 2^32 windows.
+    let u = &a | &b;
+    assert_eq!(u.chunks.len(), 1);
+    assert!(matches!(u.chunks.get(&0), Some(Chunk::Run(n)) if *n == 1 << 32));
+    assert_eq!(u.cardinality(), 1 << 43);
+    assert_eq!(u.max(), Some((1 << 43) - 1));
+    assert!(u.contains((1 << 43) - 1));
+    assert!(!u.contains(1 << 43));
+    assert_eq!(u.rank(1 << 43), 1 << 43);
+    assert_eq!(u.select((1 << 43) - 1), Some((1 << 43) - 1));
+
+    // The wire round trip writes the run as C does, as 0x7FFFF800-bit
+    // RLE chunks, and reads it back as the same single run.
+    let bytes = u.to_bytes();
+    let back = SparseMap::from_bytes(&bytes).expect("a 2^43-bit run is valid");
+    assert_eq!(back, u);
+
+    // Clearing a bit in the middle of the long run splits it exactly.
+    let mut s = u.clone();
+    assert!(s.remove(half + 5));
+    assert_eq!(s.cardinality(), (1 << 43) - 1);
+    assert!(!s.contains(half + 5));
+    assert!(s.contains(half + 4) && s.contains(half + 6));
+    assert!(matches!(s.chunks.get(&0), Some(Chunk::Run(n)) if *n == half / CHUNK_BITS));
+
+    // Insert-promotion coalesces across a gap window into one long run.
+    let mut t = s.clone();
+    assert!(t.insert(half + 5));
+    assert_eq!(t, u);
+}

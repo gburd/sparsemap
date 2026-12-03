@@ -138,7 +138,7 @@ impl SparseMap {
                 }
                 Chunk::Run(n) => {
                     // One RLE chunk per <=2^31-bit span.
-                    let mut remaining = u64::from(*n) * CHUNK_BITS;
+                    let mut remaining = *n * CHUNK_BITS;
                     let mut start = base;
                     while remaining > 0 {
                         let span = remaining.min(RLE_MAX_SPAN & !(CHUNK_BITS - 1));
@@ -292,7 +292,7 @@ impl SparseMap {
                 if rem > 0 {
                     // Flush any pending run first.
                     if run_len > 0 {
-                        chunks.insert(run_base, Chunk::Run(run_len as u32));
+                        chunks.insert(run_base, Chunk::Run(run_len));
                         run_len = 0;
                     }
                     let pbase = start + full * CHUNK_BITS;
@@ -324,7 +324,7 @@ impl SparseMap {
             }
         }
         if run_len > 0 {
-            chunks.insert(run_base, Chunk::Run(run_len as u32));
+            chunks.insert(run_base, Chunk::Run(run_len));
         }
         let map = SparseMap { chunks };
         // Bit 2^64 - 1 is not a member; the C sm_validate rejects a
@@ -354,7 +354,7 @@ fn push_run(
         *run_len += span;
     } else {
         if *run_len > 0 {
-            chunks.insert(*run_base, Chunk::Run(*run_len as u32));
+            chunks.insert(*run_base, Chunk::Run(*run_len));
         }
         *run_base = base;
         *run_len = span;
@@ -377,7 +377,7 @@ fn insert_window(
         return;
     }
     if *run_len > 0 {
-        chunks.insert(*run_base, Chunk::Run(*run_len as u32));
+        chunks.insert(*run_base, Chunk::Run(*run_len));
         *run_len = 0;
     }
     chunks.insert(base, Chunk::Dense(Box::new(w)));
