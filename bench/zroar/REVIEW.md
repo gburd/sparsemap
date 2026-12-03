@@ -110,14 +110,15 @@ The budget I actually ran, on the local host with one process per seed:
 |---|---|---|---|
 | ops, 6 seeds x 1500 s | before the canonical-form and full-node checks | 1.377e11 | 0 |
 | allocops, 2 seeds, stopped at 750 s | before the full-node check | 1.93e10 | 0 |
-| ops, 4 seeds x 1200 s | final | SOAK_OPS5 | SOAK_OPS5_F |
-| allocops, 2 seeds x 1200 s | final but one (no per-op split) | SOAK_ALLOC | 0 besides B3 |
-| oom, 2 seeds x 1200 s | final but one | SOAK_OOM | 0 besides B1/B2 |
+| ops, 4 seeds x 1200 s | final | 4.86e10 | 0 (666 non-canonical compacts, B4) |
+| allocops, 2 seeds x 1200 s | final but one (no per-op split) | 2.08e10 | 0 besides 21,440 B3 cases |
+| oom, 2 seeds x 1200 s | final but one | 1.23e10 | 0 besides 98,997 B1/B2 cases |
 
 A "check" is one compared answer: one set, remove or contains result, one
 element of a toArray or iterator comparison, or one invariant.  Across
 random point operations, round trips, compaction and every set operation,
-zroar's answers matched the oracle every time.  I found no wrong answer on
+zroar's answers matched the oracle every time, about 2.4e11 checks in
+all.  I found no wrong answer on
 any path where allocation succeeded and the input buffer was zroar's own.
 
 ## Bugs found
