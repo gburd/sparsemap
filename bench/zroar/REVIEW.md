@@ -372,8 +372,16 @@ Where zroar is better, by construction:
   uniform set at these densities touches nearly every window with one or
   two members.  zroar's array container costs 2 bytes per value plus a
   16-byte key pair per 65,536-value key.
-- Bulk set algebra on dense containers.  zroar's bitmap-container kernels
-  are vectorized word loops.
+- Point mutation and set algebra on sparse data.  zroar's `set` and
+  `remove` touch one container found by bisection.  C sparsemap's
+  `sm_add` and `sm_remove` walk the chunk stream to the place, then
+  shift its tail.  In the smoke run, 4,096 removes from census1881's
+  largest bitmap cost about 125 ns each in zroar and 12 us in C.  For
+  union and intersection over successive census1881 pairs, zroar was 25
+  to 75 times faster.  The C library's fused counts
+  (`sm_union_cardinality` and friends) were slower there than building
+  the result and counting it.  That is a sparsemap problem the harness
+  found, not a property of zroar.
 
 Where sparsemap is better, by construction:
 
@@ -382,11 +390,11 @@ Where sparsemap is better, by construction:
   containers of 8 KiB), and building it with `set` took about 7.9 s.
   sparsemap stores the same run in 56 serialized bytes, and
   `sm_add_range` builds it in O(chunks).  On the runs-density-0.1 set
-  sparsemap's map is 190 times smaller, and on the 2^31-bit run its set
-  operations take about a microsecond where zroar's take 0.1 to 0.3 s.  For a run of 2^43 bits zroar
-  would need 2^27 bitmap containers (about 1 TiB), which is not
-  representable in practice.  sparsemap's `sm_add_range(0, 2^43)` gives
-  a 65,576-byte serialized map.
+  sparsemap's map is 190 times smaller.  On the 2^31-bit run, its set
+  operations take about a microsecond where zroar's take 0.1 to 0.3 s.
+  A run of 2^43 bits would need 2^27 bitmap containers in zroar (about
+  1 TiB), which is not representable in practice.  sparsemap's
+  `sm_add_range(0, 2^43)` gives a 65,576-byte serialized map.
 - Run-heavy real data.  zroar's own BENCHMARKS.md leaves out the `_srt`
   and wikileaks sets for this reason ("run containers save CRoaring
   64-90%").  The comparison harness in bench/compare includes one `_srt`
@@ -408,13 +416,16 @@ Where sparsemap is better, by construction:
 
 Where they are close, or it depends:
 
-- Mutation in the middle of a large set.  zroar moves a growing container
+- Growth in the middle of a large set.  zroar moves a growing container
   to the end of the buffer (one container copy plus a dead slot) and
-  inserts a new key by shifting the keys node.  sparsemap shifts the byte
-  stream after the chunk it changes.  Both are O(buffer) in the worst
-  case.  zroar's README names random interleaved insert/remove as its
-  one clear loss to CRoaring.
-- Iteration and toArray.  Both are linear.  The harness measures them.
+  inserts a new key by shifting the keys node.  sparsemap shifts the
+  byte stream after the chunk it changes.  Both are O(buffer) in the
+  worst case.  zroar's README names random interleaved insert/remove as
+  its one clear loss to CRoaring.
+- Iteration.  Both are linear.  In the smoke run, zroar's iterator was
+  8 to 20 times faster than `sm_scan` on the uniform shapes, census1881
+  and sparse64, and 1.4 times faster on the clustered set.  On the
+  run-heavy shape, `sm_scan` was about twice as fast.
 
 ## Recommendations to the zroar maintainer, in priority order
 
