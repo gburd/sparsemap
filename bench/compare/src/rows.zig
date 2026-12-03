@@ -417,9 +417,23 @@ fn removeCall(comptime T: type, st: *State(T), sh: *const Shared, io: std.Io) Sa
     return .{ .ops = sh.remove_vals.len, .sink = sum, .excluded_ns = copy_ns + since(io, t2) };
 }
 
+/// True when `filter` is unset or one of its comma-separated substrings
+/// occurs in `name`.
 fn wanted(filter: ?[]const u8, name: []const u8) bool {
     const f = filter orelse return true;
-    return std.mem.indexOf(u8, name, f) != null;
+    var it = std.mem.splitScalar(u8, f, ',');
+    while (it.next()) |part| {
+        if (part.len > 0 and std.mem.indexOf(u8, name, part) != null) return true;
+    }
+    return false;
+}
+
+test wanted {
+    try std.testing.expect(wanted(null, "zroar"));
+    try std.testing.expect(wanted("zig-sm,c-O3native", "c-O3native+loc"));
+    try std.testing.expect(wanted("zig-sm,c-O3native", "zig-sm"));
+    try std.testing.expect(!wanted("zig-sm,c-O3native", "c-O2portable"));
+    try std.testing.expect(!wanted("zig-sm,c-O3native", "zroar"));
 }
 
 fn now(io: std.Io) std.Io.Clock.Timestamp {

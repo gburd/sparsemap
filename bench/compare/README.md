@@ -66,6 +66,16 @@ Options:
 | `--croaring DIR` | CRoaring checkout to use | fetched |
 | `--no-croaring` | leave CRoaring out | included |
 | `--zigsm FILE` | Zig sparsemap root file | `zig/src/sparsemap.zig` if present |
+| `--no-zigsm` | leave the Zig port out (use it if the port's API has moved past `src/zigsm_adapter.zig` and the build fails) | included when found |
+| `--quick-zig` | time only `zig-sm`, `c-O3native` and `c-O3native+loc`; zroar and CRoaring are neither fetched nor built, so the realdata sets are skipped | off |
+
+To re-check the port quickly while it is being optimized:
+
+```sh
+bench/compare/run.sh --quick-zig -q -r 3 -t 50 -o /tmp/qz   # a few minutes
+```
+
+The three implementations still have to agree on every checksum.
 
 A full run with the defaults takes a few hours.  Most of the time goes to
 the plain C rows that walk chunks on every query (rank, select and set
@@ -176,13 +186,16 @@ zig build -Dzroar=/path/to/zroar -Dcroaring=/path/to/CRoaring \
 zig build test                                  # the driver's unit tests
 zig-out/bin/smcompare --list-impls
 zig-out/bin/smcompare --time-ms 100 file:data/uniform-u100000000-d0.001.pos.bin:100000000
-zig-out/bin/smcompare --op contains --impl zroar sparse64 longruns
+zig-out/bin/smcompare --op contains --impl zroar,c-O3native sparse64 longruns
 ```
 
 A dataset argument is `file:<path>.pos.bin:<universe>`,
-`realdata:<dir>`, `oltp`, `sparse64` or `longruns`.  Without
-`-Dzroar`, `-Dcroaring` or a Zig port, those implementations are
-replaced by stub modules and left out of the binary.
+`realdata:<dir>`, `oltp`, `sparse64` or `longruns`.  `--op` and
+`--impl` take comma-separated name substrings.  Without `-Dzroar`,
+`-Dcroaring` or a Zig port (`-Dzigsm=none` forces it out), those
+implementations are replaced by stub modules and left out of the
+binary.  Checksums are compared only among the implementations that
+run, so a single `--impl` checks nothing.
 
 ## Limits
 

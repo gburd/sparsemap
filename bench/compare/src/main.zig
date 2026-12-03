@@ -37,8 +37,8 @@ const usage =
     \\    oltp | sparse64 | longruns            built in
     \\options:
     \\  --time-ms N    per-row, per-implementation budget (default 300)
-    \\  --op S         only rows whose op contains S
-    \\  --impl S       only implementations whose name contains S
+    \\  --op S[,S..]   only rows whose op contains one of the S
+    \\  --impl S[,S..] only implementations whose name contains one of the S
     \\  --reverse      time the implementations in reverse order (ABBA rounds)
     \\  --list-impls   print the implementations in this build and exit
     \\

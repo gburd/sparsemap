@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const zigsm_root = b.option(
         []const u8,
         "zigsm",
-        "Path to the Zig sparsemap root source file (default ../../zig/src/sparsemap.zig if present)",
+        "Path to the Zig sparsemap root source file, or none (default ../../zig/src/sparsemap.zig if present)",
     );
     const croaring_dir = b.option(
         []const u8,
@@ -172,11 +172,14 @@ fn optionalModule(
     });
 }
 
-/// The Zig port's root file: the explicit option, or the in-tree default
-/// when that file exists (it will once the port lands on this branch's
-/// lineage).
+/// The Zig port's root file: the explicit option (`none` leaves the port
+/// out), or the in-tree default when that file exists (it will once the
+/// port lands on this branch's lineage).
 fn resolveZigsm(b: *std.Build, opt: ?[]const u8) ?[]const u8 {
-    if (opt) |p| return absolute(b, p);
+    if (opt) |p| {
+        if (std.mem.eql(u8, p, "none")) return null;
+        return absolute(b, p);
+    }
     const default = absolute(b, "../../zig/src/sparsemap.zig");
     return if (exists(b, default)) default else null;
 }
