@@ -76,7 +76,8 @@ next to it, which made this review much faster.
 
 ## Correctness: what I ran
 
-- zroar's own suite (`zig build test`, Debug and ReleaseSafe, 121 tests)
+- zroar's own suite (`zig build test`: 122 tests in Debug, 122 with
+  `-Doptimize=ReleaseSafe`)
   passes.
 - zroar's own differential test against CRoaring (`zig build difftest
   -Dcroaring=...`) passes: "810000 ops over 8 streams, 810 cardinality
@@ -334,22 +335,43 @@ sparsemap keys on 2048-bit windows in a variable-width chunk stream with
 run encoding.  Reaching chunk k without its optional locator is a linear
 walk.
 
-The measurements below are from bench/zroar's helpers and
-bench/compare's driver on the development host.  They are single runs,
-so treat the times as noisy.  The sizes are exact.
+The table below comes from bench/compare's smoke run on the development
+host: 3 ABBA rounds, a 30 ms budget per row, medians, one CPU pinned, no
+frequency control.  The times are noisy and only for orientation; the
+sizes are exact.  "C" is C sparsemap 5.9 at -O3 without the locator,
+"C+loc" with it.
+
+| dataset | bytes/member C / zroar (serialized) | contains_rand C / C+loc / zroar | open + one contains, C / zroar |
+|---|---|---|---|
+| uniform, 10^8 universe, density 1e-4 | 19.25 / 5.82 | 19 us / 108 ns / 90 ns | 252 us / 96 ns |
+| uniform, density 1e-3 | 12.5 / 2.38 | 110 us / 144 ns / 103 ns | 1.53 ms / 112 ns |
+| clustered, density 1e-3 | 0.435 / 2.16 | 2.0 us / 78 ns / 78 ns | 40 us / 85 ns |
+| runs, density 0.1 | 0.004 / 0.760 | 4.0 us / 89 ns / 98 ns | 45 us / 129 ns |
+| census1881 (realdata, 200 bitmaps) | 4.70 / 2.04 | 6.8 us / 96 ns / 92 ns | 16.5 us / 40 ns |
+| sparse64 (10^5 values over 2^48..2^64) | 24 / 32 | 331 us / 234 ns / 169 ns | 3.7 ms / 185 ns |
+| one run of 2^31 + 1000 bits | 2.6e-8 / 0.125 | 15 ns / 19 ns / 202 ns | 142 ns / 227 ns |
 
 Where zroar is better, by construction:
 
-- Random point queries with no extra index.  For random `contains` on
-  the uniform 10^8-universe sets, zroar answered in tens of ns.  Plain C
-  sparsemap took tens to hundreds of microseconds, because it walks
-  chunks from the start.  With `sm_locator_build`, sparsemap comes within
-  a small factor of zroar.  The locator, though, is a separate structure
-  that must be rebuilt after any mutation.  zroar needs none.
-- Opening a stored buffer and mutating it in place.  zroar opens in O(1)
-  and copies the buffer only on the first write.  sparsemap's
-  `sm_deserialize` validates and copies; `sm_open` attaches without a
-  copy but walks the chunks to size the map.
+- Random point queries with no extra index.  For random `contains`,
+  zroar answers in about 100 ns on every shape above except the long
+  run.  Plain C sparsemap walks chunks from the start, so it takes
+  microseconds to hundreds of microseconds.  With `sm_locator_build`, C
+  sparsemap comes within about 1.5x of zroar.  The locator, though, is a
+  separate structure that must be rebuilt after any mutation; zroar
+  needs none.
+- Opening a stored buffer per query.  zroar's open is O(1), so open plus
+  one contains takes about 100 ns.  sparsemap's `sm_deserialize`
+  validates and copies the whole map, which costs microseconds to
+  milliseconds; `sm_open` attaches without a copy but still walks the
+  chunks to size the map.
+- Uniform random sparse data.  On the uniform 10^8-universe sets and on
+  census1881, zroar's compacted buffer is 2.3 to 5.3 times smaller than
+  C sparsemap's serialized map.  A sparsemap chunk costs a 16-byte header
+  per 2048-bit window it touches plus 8 bytes per mixed word, and a
+  uniform set at these densities touches nearly every window with one or
+  two members.  zroar's array container costs 2 bytes per value plus a
+  16-byte key pair per 65,536-value key.
 - Bulk set algebra on dense containers.  zroar's bitmap-container kernels
   are vectorized word loops.
 
@@ -359,7 +381,9 @@ Where sparsemap is better, by construction:
   members costs zroar 269,221,952 bytes after `compact` (32,768 bitmap
   containers of 8 KiB), and building it with `set` took about 7.9 s.
   sparsemap stores the same run in 56 serialized bytes, and
-  `sm_add_range` builds it in O(chunks).  For a run of 2^43 bits zroar
+  `sm_add_range` builds it in O(chunks).  On the runs-density-0.1 set
+  sparsemap's map is 190 times smaller, and on the 2^31-bit run its set
+  operations take about a microsecond where zroar's take 0.1 to 0.3 s.  For a run of 2^43 bits zroar
   would need 2^27 bitmap containers (about 1 TiB), which is not
   representable in practice.  sparsemap's `sm_add_range(0, 2^43)` gives
   a 65,576-byte serialized map.
@@ -373,12 +397,11 @@ Where sparsemap is better, by construction:
   reports these rows as n/a for zroar, not emulated.
 - Lone values scattered over the 64-bit space.  Each lone value costs
   zroar one keys-node pair (16 bytes) plus a minimum container (16
-  bytes): 100,000 random values above 2^48 compacted to 3,200,064 bytes,
-  32 bytes per value.  sparsemap serialized the same shape (a different
-  random draw, same distribution) in 2,400,024 bytes, 24 bytes per value.
-  zroar's DESIGN.md names this its design point, and its binary-searched
-  index does make point queries on it fast.  But it is not the denser
-  form.
+  bytes), 32 bytes per value; C sparsemap needs 24.  zroar's DESIGN.md
+  names this shape its design point, and its binary-searched index does
+  make point queries on it fast.  But it is not the denser form.
+- Clustered data.  On the clustered set above, sparsemap is 5 times
+  smaller, because members that share a 64-bit word share its 8 bytes.
 - Empty and tiny sets.  An empty zroar bitmap is 64 bytes after
   `compact`; an empty sparsemap serializes to 24.
 - Big-endian hosts and hostile input (see above).
