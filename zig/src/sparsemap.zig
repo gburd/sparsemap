@@ -118,19 +118,26 @@ fn classify(desc: u64, mixed: []const u64) Shape {
 /// bits is a run, and a run ending on a window boundary absorbs a run that
 /// starts there.  Every bulk operation builds its result through this.
 const Builder = struct {
+    gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
     words: std.ArrayList(u64) = .empty,
     run_start: u64 = 0,
     run_len: u64 = 0,
     card: u64 = 0,
 
-    fn deinit(b: *Builder, gpa: Allocator) void {
-        b.entries.deinit(gpa);
-        b.words.deinit(gpa);
+    fn deinit(b: *Builder) void {
+        b.entries.deinit(b.gpa);
+        b.words.deinit(b.gpa);
+    }
+
+    fn done(b: *const Builder) bool {
+        _ = b;
+        return false;
     }
 
     /// Emit the pending run, if any.
-    fn flush(b: *Builder, gpa: Allocator) Error!void {
+    fn flush(b: *Builder) Error!void {
+        const gpa = b.gpa;
         if (b.run_len == 0) return;
         try b.entries.append(gpa, .{ .start = b.run_start, .desc = run_tag, .aux = b.run_len, .cum = b.card });
         b.card += b.run_len;
@@ -139,25 +146,26 @@ const Builder = struct {
 
     /// Add the run [start, start + len); start is window-aligned and lies
     /// past everything pushed so far.
-    fn pushRun(b: *Builder, gpa: Allocator, start: u64, len: u64) Error!void {
+    fn pushRun(b: *Builder, start: u64, len: u64) Error!void {
         assert(start % window_bits == 0 and len > 0);
         if (b.run_len > 0 and b.run_len % window_bits == 0 and b.run_start + b.run_len == start) {
             b.run_len += len;
             return;
         }
-        try b.flush(gpa);
+        try b.flush();
         b.run_start = start;
         b.run_len = len;
     }
 
     /// Add a bitmap window given as a descriptor plus its mixed words in
     /// slot order.  The window lies past everything pushed so far.
-    fn pushDesc(b: *Builder, gpa: Allocator, start: u64, desc: u64, mixed: []const u64) Error!void {
+    fn pushDesc(b: *Builder, start: u64, desc: u64, mixed: []const u64) Error!void {
+        const gpa = b.gpa;
         switch (classify(desc, mixed)) {
             .empty => {},
-            .prefix => |n| try b.pushRun(gpa, start, n),
+            .prefix => |n| try b.pushRun(start, n),
             .mixed => {
-                try b.flush(gpa);
+                try b.flush();
                 try b.entries.ensureUnusedCapacity(gpa, 1);
                 try b.words.appendSlice(gpa, mixed);
                 b.entries.appendAssumeCapacity(.{ .start = start, .desc = desc, .aux = b.words.items.len - mixed.len, .cum = b.card });
@@ -168,7 +176,7 @@ const Builder = struct {
     }
 
     /// Add a whole window of bits.
-    fn pushWindow(b: *Builder, gpa: Allocator, start: u64, w: *const Window) Error!void {
+    fn pushWindow(b: *Builder, start: u64, w: *const Window) Error!void {
         var desc: u64 = 0;
         var mixed: [window_words]u64 = undefined;
         var n: usize = 0;
@@ -180,11 +188,165 @@ const Builder = struct {
                 n += 1;
             }
         }
-        try b.pushDesc(gpa, start, desc, mixed[0..n]);
+        try b.pushDesc(start, desc, mixed[0..n]);
     }
 
-    fn finish(b: *Builder, gpa: Allocator) Error!void {
-        try b.flush(gpa);
+    fn finish(b: *Builder) Error!void {
+        try b.flush();
+    }
+};
+
+/// Number of windows in the universe: 2^53.  Window indices fit a u64
+/// with room to spare, so window arithmetic never wraps.
+const window_count: u64 = 1 << 53;
+
+/// What a source holds over a span of windows starting at the window
+/// asked about: nothing, all ones, or one window of mixed bits.
+const SegKind = enum { zero, ones, bits };
+const Seg = struct {
+    kind: SegKind,
+    /// Exclusive end window of the span; win + 1 for `bits`.
+    end: u64,
+};
+
+/// The set operation a merge applies, word by word.
+pub const Op = enum {
+    @"and",
+    @"or",
+    andnot,
+    xor,
+
+    fn word(op: Op, a: u64, b: u64) u64 {
+        return switch (op) {
+            .@"and" => a & b,
+            .@"or" => a | b,
+            .andnot => a & ~b,
+            .xor => a ^ b,
+        };
+    }
+
+    fn bit(op: Op, a: bool, b: bool) bool {
+        return op.word(@intFromBool(a), @intFromBool(b)) != 0;
+    }
+};
+
+/// Reads a map window by window in ascending order.
+const MapCursor = struct {
+    m: *const SparseMap,
+    i: usize,
+
+    fn init(m: *const SparseMap, win: u64) MapCursor {
+        var c: MapCursor = .{ .m = m, .i = 0 };
+        if (m.findEntry(win << 11)) |i| c.i = i;
+        return c;
+    }
+
+    /// The span of windows starting at `win`; `win` must not decrease
+    /// between calls.
+    fn seg(c: *MapCursor, win: u64) Seg {
+        const starts = c.m.entries.items(.start);
+        const descs = c.m.entries.items(.desc);
+        const auxs = c.m.entries.items(.aux);
+        while (c.i < starts.len and lastWindowOf(starts[c.i], descs[c.i], auxs[c.i]) < win) c.i += 1;
+        if (c.i == starts.len) return .{ .kind = .zero, .end = window_count };
+        const sw = starts[c.i] >> 11;
+        if (sw > win) return .{ .kind = .zero, .end = sw };
+        if (descs[c.i] == run_tag) {
+            const full = sw + auxs[c.i] / window_bits;
+            if (win < full) return .{ .kind = .ones, .end = full };
+        }
+        return .{ .kind = .bits, .end = win + 1 };
+    }
+
+    /// The bits of window `win`, which `seg` just reported as `bits`.
+    fn window(c: *const MapCursor, win: u64) Window {
+        return c.m.windowOf(c.m.entryAt(c.i), win << 11);
+    }
+};
+
+fn lastWindowOf(start: u64, desc: u64, aux: u64) u64 {
+    if (desc == run_tag) return (start + (aux - 1)) >> 11;
+    return start >> 11;
+}
+
+/// The half-open range [lo, hi) as a merge source; lo < hi <= maxInt(u64).
+const RangeSource = struct {
+    lo: u64,
+    hi: u64,
+
+    fn seg(r: *RangeSource, win: u64) Seg {
+        const first = r.lo >> 11;
+        const last = (r.hi - 1) >> 11;
+        if (win < first) return .{ .kind = .zero, .end = first };
+        if (win > last) return .{ .kind = .zero, .end = window_count };
+        const full_lo = first + @intFromBool(r.lo % window_bits != 0);
+        const full_hi = r.hi >> 11;
+        if (win >= full_lo and win < full_hi) return .{ .kind = .ones, .end = full_hi };
+        return .{ .kind = .bits, .end = win + 1 };
+    }
+
+    fn window(r: *const RangeSource, win: u64) Window {
+        var w: Window = @splat(0);
+        const base = win << 11;
+        const a: usize = @intCast(@max(r.lo, base) - base);
+        const b: usize = @intCast(@min(r.hi - base, window_bits));
+        setBits(&w, a, b);
+        return w;
+    }
+};
+
+/// The window contents a source reports for `win`.
+fn sourceWindow(src: anytype, s: Seg, win: u64) Window {
+    return switch (s.kind) {
+        .zero => @splat(0),
+        .ones => @splat(std.math.maxInt(u64)),
+        .bits => src.window(win),
+    };
+}
+
+/// Feed `a op b` over windows [win_lo, win_hi) to `sink` (a Builder or a
+/// Counter).  Spans where neither side has mixed bits cost O(1) however
+/// many windows they cover.
+fn merge(sink: anytype, a: anytype, b: anytype, op: Op, win_lo: u64, win_hi: u64) Error!void {
+    var win = win_lo;
+    while (win < win_hi and !sink.done()) {
+        const sa = a.seg(win);
+        const sb = b.seg(win);
+        if (sa.kind != .bits and sb.kind != .bits) {
+            const end = @min(sa.end, sb.end, win_hi);
+            if (op.bit(sa.kind == .ones, sb.kind == .ones)) {
+                try sink.pushRun(win << 11, (end - win) << 11);
+            }
+            win = end;
+            continue;
+        }
+        const wa = sourceWindow(a, sa, win);
+        const wb = sourceWindow(b, sb, win);
+        var out: Window = undefined;
+        for (&out, wa, wb) |*o, x, y| o.* = op.word(x, y);
+        try sink.pushWindow(win << 11, &out);
+        win += 1;
+    }
+}
+
+/// A merge sink that only counts the members it is given.
+const Counter = struct {
+    count: u64 = 0,
+    /// Stop as soon as one member is seen (for intersects/isSubset).
+    any: bool = false,
+
+    fn done(c: *const Counter) bool {
+        return c.any and c.count > 0;
+    }
+
+    fn pushRun(c: *Counter, start: u64, len: u64) Error!void {
+        _ = start;
+        c.count += len;
+    }
+
+    fn pushWindow(c: *Counter, start: u64, w: *const Window) Error!void {
+        _ = start;
+        for (w) |x| c.count += @popCount(x);
     }
 };
 
@@ -268,14 +430,14 @@ pub const SparseMap = struct {
     /// The full contents of the window starting at `wstart`, which entry
     /// `e` covers.
     fn windowOf(self: *const SparseMap, e: Entry, wstart: u64) Window {
-        var w: Window = @splat(0);
+        var w: Window = undefined;
         if (e.isRun()) {
+            w = @splat(0);
             const end_rel = e.aux - (wstart - e.start);
-            const n: usize = @intCast(@min(end_rel, window_bits));
-            fillPrefix(&w, n);
+            fillPrefix(&w, @intCast(@min(end_rel, window_bits)));
             return w;
         }
-        for (0..window_words) |s| w[s] = self.slotWord(e, @intCast(s));
+        expandDesc(e.desc, self.words.items[@intCast(e.aux)..], &w);
         return w;
     }
 
@@ -312,66 +474,73 @@ pub const SparseMap = struct {
 
     /// Flip bit `x` to `value`; the caller has checked it differs.
     fn setBit(self: *SparseMap, x: u64, value: bool) Error!void {
-        const wstart = x & ~(window_bits - 1);
-        const rel: usize = @intCast(x - wstart);
-        var w: Window = @splat(0);
-        if (self.findEntry(x)) |i| {
-            const e = self.entryAt(i);
-            if (e.lastWindow() >= (x >> 11)) w = self.windowOf(e, wstart);
-        }
-        const bit = @as(u64, 1) << @intCast(rel & 63);
-        if (value) w[rel >> 6] |= bit else w[rel >> 6] &= ~bit;
-        try self.replaceWindow(wstart, &w);
+        var r: RangeSource = .{ .lo = x, .hi = x + 1 };
+        try self.rewrite(&r, if (value) .@"or" else .andnot, x >> 11, (x >> 11) + 1);
     }
 
-    /// Replace the contents of the window starting at `wstart` with `w`,
-    /// re-canonicalizing it together with its neighbours.  On OutOfMemory
-    /// the map is unchanged.
-    fn replaceWindow(self: *SparseMap, wstart: u64, w: *const Window) Error!void {
-        const win = wstart >> 11;
-        const n = self.entries.len;
-        // The entry covering the window, or the insertion point.
-        var k: usize = 0;
-        var covered = false;
-        if (self.findEntry(wstart + (window_bits - 1))) |i| {
-            if (self.entryAt(i).lastWindow() >= win) {
-                k = i;
-                covered = true;
-            } else k = i + 1;
-        }
-        const lo = if (k > 0) k - 1 else 0;
-        const hi = @min(n, k + @as(usize, if (covered) 2 else 1));
+    /// Set every bit in [lo, hi).  The range is half open and hi is at
+    /// most maxInt(u64), so it never includes the non-member maxInt(u64).
+    /// lo >= hi is a no-op.  O(log entries + entries touched + output),
+    /// however wide the range: a 2^43-bit range is one run entry.  On
+    /// OutOfMemory the map is unchanged.
+    pub fn addRange(self: *SparseMap, lo: u64, hi: u64) Error!void {
+        try self.applyRange(lo, hi, .@"or");
+    }
 
-        var b: Builder = .{};
-        defer b.deinit(self.gpa);
-        var placed = false;
-        for (lo..hi) |i| {
-            const e = self.entryAt(i);
-            if (covered and i == k) {
-                if (e.isRun() and e.start < wstart) try b.pushRun(self.gpa, e.start, wstart - e.start);
-                try b.pushWindow(self.gpa, wstart, w);
-                if (e.isRun() and e.lastWindow() > win) {
-                    const next = wstart + window_bits;
-                    try b.pushRun(self.gpa, next, e.aux - (next - e.start));
-                }
-                placed = true;
-                continue;
-            }
-            if (!placed and e.start > wstart) {
-                try b.pushWindow(self.gpa, wstart, w);
-                placed = true;
-            }
-            try self.pushEntry(&b, e);
+    /// Clear every bit in [lo, hi).  lo >= hi is a no-op.  Same cost and
+    /// failure contract as `addRange`.
+    pub fn removeRange(self: *SparseMap, lo: u64, hi: u64) Error!void {
+        try self.applyRange(lo, hi, .andnot);
+    }
+
+    /// Complement every bit in [lo, hi): members leave, non-members join.
+    /// lo >= hi is a no-op.  Same cost and failure contract as `addRange`.
+    pub fn flipRange(self: *SparseMap, lo: u64, hi: u64) Error!void {
+        try self.applyRange(lo, hi, .xor);
+    }
+
+    fn applyRange(self: *SparseMap, lo: u64, hi: u64, op: Op) Error!void {
+        if (lo >= hi) return;
+        var r: RangeSource = .{ .lo = lo, .hi = hi };
+        try self.rewrite(&r, op, lo >> 11, ((hi - 1) >> 11) + 1);
+    }
+
+    /// Replace the map over windows [win_lo, win_hi) with `self op src`,
+    /// where `src` holds nothing outside that span, re-canonicalizing the
+    /// touched entries together with one neighbour on each side.  On
+    /// OutOfMemory the map is unchanged.
+    fn rewrite(self: *SparseMap, src: anytype, op: Op, win_lo: u64, win_hi: u64) Error!void {
+        const n = self.entries.len;
+        const starts = self.entries.items(.start);
+        // First entry reaching win_lo, and first entry starting at or
+        // after win_hi.
+        var k_lo: usize = 0;
+        if (self.findEntry(win_lo << 11)) |i| {
+            k_lo = if (self.entryAt(i).lastWindow() >= win_lo) i else i + 1;
         }
-        if (!placed) try b.pushWindow(self.gpa, wstart, w);
-        try b.finish(self.gpa);
+        var k_hi = k_lo;
+        while (k_hi < n and (starts[k_hi] >> 11) < win_hi) k_hi += 1;
+        const lo = if (k_lo > 0) k_lo - 1 else 0;
+        const hi = @min(n, k_hi + 1);
+        var span_lo = win_lo;
+        var span_hi = win_hi;
+        if (lo < hi) {
+            span_lo = @min(span_lo, starts[lo] >> 11);
+            span_hi = @max(span_hi, self.entryAt(hi - 1).lastWindow() + 1);
+        }
+
+        var b: Builder = .{ .gpa = self.gpa };
+        defer b.deinit();
+        var mc = MapCursor.init(self, span_lo);
+        try merge(&b, &mc, src, op, span_lo, span_hi);
+        try b.finish();
         try self.splice(lo, hi, &b);
     }
 
     /// Feed an existing canonical entry to a builder.
     fn pushEntry(self: *const SparseMap, b: *Builder, e: Entry) Error!void {
-        if (e.isRun()) return b.pushRun(self.gpa, e.start, e.aux);
-        try b.pushDesc(self.gpa, e.start, e.desc, self.mixedWords(e));
+        if (e.isRun()) return b.pushRun(e.start, e.aux);
+        try b.pushDesc(e.start, e.desc, self.mixedWords(e));
     }
 
     /// Replace entries [lo, hi) with the builder's output, moving the word
@@ -441,8 +610,8 @@ pub const SparseMap = struct {
     /// Check every structural invariant; used by the tests and after
     /// decoding.  Returns false on the first violation.
     pub fn validate(self: *const SparseMap) bool {
-        var b: Builder = .{};
-        defer b.deinit(self.gpa);
+        var b: Builder = .{ .gpa = self.gpa };
+        defer b.deinit();
         var words: usize = 0;
         var card: u64 = 0;
         var prev_last: ?u64 = null;
@@ -478,6 +647,37 @@ pub const SparseMap = struct {
         return words == self.words.items.len and card == self.total;
     }
 };
+
+/// Expand a bitmap descriptor and its mixed words (starting at
+/// `mixed[0]`) into a full window.
+fn expandDesc(desc: u64, mixed: []const u64, w: *Window) void {
+    var m: usize = 0;
+    var d = desc;
+    for (w) |*x| {
+        switch (@as(u2, @truncate(d))) {
+            0b11 => x.* = std.math.maxInt(u64),
+            0b10 => {
+                x.* = mixed[m];
+                m += 1;
+            },
+            else => x.* = 0,
+        }
+        d >>= 2;
+    }
+}
+
+/// Set bits [a, b) of `w`, a <= b <= 2048.
+fn setBits(w: *Window, a: usize, b: usize) void {
+    var i = a;
+    while (i < b) {
+        const word = i / 64;
+        const lo: u6 = @intCast(i % 64);
+        const n = @min(b - i, 64 - @as(usize, lo));
+        const mask = if (n == 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(n)) - 1) << lo;
+        w[word] |= mask;
+        i += n;
+    }
+}
 
 /// Set bits [0, n) of `w`, n <= 2048.
 fn fillPrefix(w: *Window, n: usize) void {
