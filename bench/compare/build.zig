@@ -85,7 +85,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.linkLibrary(native_lib);
     exe_mod.linkLibrary(portable_lib);
 
-    exe_mod.addImport("zroar", optionalModule(b, target, optimize, if (zroar_dir) |d|
+    exe_mod.addImport("zroar", optionalModule(b, target, optimize, "zroar", if (zroar_dir) |d|
         b.pathJoin(&.{ absolute(b, d), "src", "zroar.zig" })
     else
         null));
@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
         b,
         target,
         optimize,
+        "zigsm",
         resolveZigsm(b, zigsm_root),
     ));
 
@@ -147,21 +148,23 @@ fn addCSparsemap(b: *std.Build, o: CLibOptions) *std.Build.Step.Compile {
     return b.addLibrary(.{ .name = o.name, .root_module = mod });
 }
 
-/// The module at `root`, or the stub (whose `available` is false) when the
-/// path is null or names no file.
+/// The module at `root`, or src/stub_<name>.zig (whose `available` is
+/// false) when the path is null or names no file.
 fn optionalModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    comptime name: []const u8,
     root: ?[]const u8,
 ) *std.Build.Module {
+    const stub = b.path("src/stub_" ++ name ++ ".zig");
     const path: std.Build.LazyPath = if (root) |r| blk: {
         if (!exists(b, r)) {
             std.log.warn("{s} not found; that implementation is skipped", .{r});
-            break :blk b.path("src/stub.zig");
+            break :blk stub;
         }
         break :blk .{ .cwd_relative = r };
-    } else b.path("src/stub.zig");
+    } else stub;
     return b.createModule(.{
         .root_source_file = path,
         .target = target,
@@ -194,7 +197,7 @@ fn addCroaring(
     dir: ?[]const u8,
 ) void {
     const root = if (dir) |d| absolute(b, d) else {
-        mod.addImport("croaring", optionalModule(b, target, optimize, null));
+        mod.addImport("croaring", optionalModule(b, target, optimize, "croaring", null));
         return;
     };
     const wrapper = b.createModule(.{

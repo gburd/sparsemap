@@ -22,6 +22,13 @@ pub const Cursor = extern struct {
 pub const Map = opaque {};
 pub const Locator = opaque {};
 
+/// sm_allocator_t.
+pub const Allocator = extern struct {
+    malloc: *const fn (usize) callconv(.c) ?*anyopaque,
+    realloc: *const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque,
+    free: *const fn (?*anyopaque) callconv(.c) void,
+};
+
 /// The C API under `prefix`, e.g. `Api("smn_")`.
 pub fn Api(comptime prefix: []const u8) type {
     return struct {
@@ -29,7 +36,18 @@ pub fn Api(comptime prefix: []const u8) type {
             return @extern(T, .{ .name = prefix ++ name });
         }
 
+        pub const set_allocator = ext(*const fn (Allocator) callconv(.c) void, "sm_set_allocator");
         pub const create = ext(*const fn (usize) callconv(.c) ?*Map, "sm_create");
+        pub const copy = ext(*const fn (*const Map) callconv(.c) ?*Map, "sm_copy");
+        pub const get_capacity = ext(*const fn (*const Map) callconv(.c) usize, "sm_get_capacity");
+        pub const set_data_size = ext(
+            *const fn (*Map, ?[*]u8, usize) callconv(.c) ?*Map,
+            "sm_set_data_size",
+        );
+        pub const add_grow_cursor = ext(
+            *const fn (*?*Map, u64, *Cursor) callconv(.c) u64,
+            "sm_add_grow_cursor",
+        );
         pub const free = ext(*const fn (?*Map) callconv(.c) void, "sm_free");
         pub const add_grow = ext(*const fn (*?*Map, u64) callconv(.c) u64, "sm_add_grow");
         pub const add_many_grow = ext(
@@ -51,6 +69,10 @@ pub fn Api(comptime prefix: []const u8) type {
         pub const next_member = ext(
             *const fn (*const Map, u64, ?*Cursor) callconv(.c) u64,
             "sm_next_member",
+        );
+        pub const scan = ext(
+            *const fn (*const Map, *const fn ([*]u64, usize, ?*anyopaque) callconv(.c) void, usize, ?*anyopaque) callconv(.c) void,
+            "sm_scan",
         );
         pub const to_array = ext(
             *const fn (*const Map, ?[*]u64, *usize) callconv(.c) void,
