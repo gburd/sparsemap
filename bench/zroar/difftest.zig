@@ -40,6 +40,8 @@ var checks: u64 = 0;
 var round_seed: u64 = 0;
 var round_no: u64 = 0;
 var op_no: u64 = 0;
+/// Equal sets whose compacted buffers differed (see expectCanonical).
+var noncanonical: u64 = 0;
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("DIFFTEST FAILED (seed 0x{x} round {d} op {d}): " ++ fmt ++ "\n", .{ round_seed, round_no, op_no } ++ args);
@@ -375,6 +377,11 @@ fn setOps(gpa: std.mem.Allocator, rnd: std.Random, s: *Subject, profile: Profile
     ip_andnot.andNotInPlace(&other.bm);
     try compareAll(gpa, &ip_andnot, &want_andnot);
 
+    // DESIGN.md: compact is the canonicalizer, so equal sets compact to
+    // identical bytes whatever built them.
+    try expectCanonical(&.{ &r_or, &r_fast, &ip_or });
+    try expectCanonical(&.{ &r_and, &ip_and });
+
     // Continue on one of the results, so later mutations exercise bitmaps
     // that the set operations laid out.
     const pick = rnd.uintLessThan(u8, 7);
@@ -397,6 +404,25 @@ fn setOps(gpa: std.mem.Allocator, rnd: std.Random, s: *Subject, profile: Profile
     src.* = try Bitmap.init(gpa);
     s.o.clearRetainingCapacity();
     try s.o.appendSlice(gpa, want.items);
+}
+
+/// Compacts copies of `bms` (which must hold equal sets) and requires
+/// byte-identical buffers.
+fn expectCanonical(bms: []const *Bitmap) !void {
+    var first = try bms[0].clone();
+    defer first.deinit();
+    try first.compact();
+    for (bms[1..]) |bm| {
+        var c = try bm.clone();
+        defer c.deinit();
+        try c.compact();
+        checks += 1;
+        // A known finding (REVIEW.md, repro compact_not_canonical): equal
+        // sets can compact to different layouts.  Counted, not fatal, so
+        // the soak keeps looking for other bugs; the contents were already
+        // checked against the oracle.
+        if (!std.mem.eql(u8, first.toBuffer(), c.toBuffer())) noncanonical += 1;
+    }
 }
 
 fn opsRound(gpa: std.mem.Allocator, rnd: std.Random) !void {
@@ -630,10 +656,10 @@ pub fn main(init: std.process.Init) !void {
         const elapsed: u64 = @intCast(start.untilNow(io).raw.toSeconds());
         if (elapsed >= last_print + 30) {
             last_print = elapsed;
-            std.debug.print("seed 0x{x} rounds {d} checks {d} oom-recoveries {d} elapsed {d}s\n", .{ seed, round_no + 1, checks, oom_failures, elapsed });
+            std.debug.print("seed 0x{x} rounds {d} checks {d} oom-recoveries {d} noncanonical-compacts {d} elapsed {d}s\n", .{ seed, round_no + 1, checks, oom_failures, noncanonical, elapsed });
         }
         if (elapsed >= seconds or checks >= max_checks) break;
     }
     if (debug_alloc.deinit() == .leak) fail("allocator reports a leak", .{});
-    std.debug.print("DONE seed 0x{x} rounds {d} checks {d} oom-recoveries {d} failures 0\n", .{ seed, round_no + 1, checks, oom_failures });
+    std.debug.print("DONE seed 0x{x} rounds {d} checks {d} oom-recoveries {d} noncanonical-compacts {d} failures 0\n", .{ seed, round_no + 1, checks, oom_failures, noncanonical });
 }

@@ -36,6 +36,8 @@ const Case = enum {
     /// does not copy out, so in ReleaseFast it writes into the caller's
     /// buffer.
     borrow_remove_writes,
+    /// Two bitmaps holding the same set compact to different bytes.
+    compact_not_canonical,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -56,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
         .truncated_is_empty => try truncatedIsEmpty(gpa),
         .truncated_half => try truncatedHalf(gpa),
         .borrow_remove_writes => try borrowRemoveWrites(gpa),
+        .compact_not_canonical => try compactNotCanonical(gpa),
     }
 }
 
@@ -234,4 +237,34 @@ fn borrowRemoveWrites(gpa: std.mem.Allocator) !void {
     std.debug.print("borrowed; remove(2) ...\n", .{});
     const removed = h.remove(2);
     std.debug.print("remove(2) = {}; caller's buffer unchanged: {}\n", .{ removed, std.mem.eql(u8, before, buf) });
+}
+
+/// The set {1<<16, 2<<16, 3<<16} built in ascending order and in the order
+/// 3<<16, 1<<16, 2<<16.  New containers are appended, so the second bitmap
+/// holds key 3<<16's container before key 1<<16's.  No container moved, so
+/// there are no dead slots, every container is already at its compact size
+/// (8 u16s) and the keys node (48 u16s, room for 5 keys) is exactly the node
+/// `compact` would size for 4 keys.  After `clone` (capacity == length)
+/// `compact` sees nothing to reclaim, only zeroes the slack and keeps the
+/// layout, so the offsets in the keys node differ.  DESIGN.md: "equal sets
+/// compact to identical bytes".
+fn compactNotCanonical(gpa: std.mem.Allocator) !void {
+    const orders = [_][]const u64{
+        &.{ 1 << 16, 2 << 16, 3 << 16 },
+        &.{ 3 << 16, 1 << 16, 2 << 16 },
+    };
+    var keep: [2]Bitmap = undefined;
+    for (orders, 0..) |order, i| {
+        var bm = try Bitmap.init(gpa);
+        defer bm.deinit();
+        for (order) |v| _ = try bm.set(v);
+        keep[i] = try bm.clone();
+        try keep[i].compact();
+    }
+    defer for (&keep) |*k| k.deinit();
+    const x = keep[0].toBuffer();
+    const y = keep[1].toBuffer();
+    std.debug.print("compacted sizes {d} and {d}; offset of key 1<<16: {d} and {d}; identical bytes: {}\n", .{
+        x.len, y.len, keep[0].keys().val(1), keep[1].keys().val(1), std.mem.eql(u8, x, y),
+    });
 }
