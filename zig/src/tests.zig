@@ -62,6 +62,52 @@ const Oracle = struct {
         o.iv = out;
     }
 
+    fn rank(o: *const Oracle, x: u64) u64 {
+        var n: u64 = 0;
+        for (o.iv.items) |v| {
+            if (x <= v[0]) break;
+            n += @min(x, v[1]) - v[0];
+        }
+        return n;
+    }
+
+    fn select1(o: *const Oracle, n: u64) ?u64 {
+        var left = n;
+        for (o.iv.items) |v| {
+            if (left < v[1] - v[0]) return v[0] + left;
+            left -= v[1] - v[0];
+        }
+        return null;
+    }
+
+    fn select0(o: *const Oracle, n: u64) ?u64 {
+        var left = n;
+        var gap_lo: u64 = 0;
+        for (o.iv.items) |v| {
+            if (left < v[0] - gap_lo) return gap_lo + left;
+            left -= v[0] - gap_lo;
+            gap_lo = v[1];
+        }
+        // The last gap is [gap_lo, 2^64 - 1).
+        if (left < max_u64 - gap_lo) return gap_lo + left;
+        return null;
+    }
+
+    fn next(o: *const Oracle, x: u64) ?u64 {
+        for (o.iv.items) |v| if (v[1] > x) return @max(x, v[0]);
+        return null;
+    }
+
+    fn prev(o: *const Oracle, x: u64) ?u64 {
+        var i = o.iv.items.len;
+        while (i > 0) {
+            i -= 1;
+            const v = o.iv.items[i];
+            if (v[0] <= x) return @min(x, v[1] - 1);
+        }
+        return null;
+    }
+
     fn add(o: *Oracle, x: u64) !bool {
         if (o.contains(x)) return false;
         try o.apply(x, x + 1, .@"or");
@@ -109,6 +155,55 @@ fn checkAgainst(m: *const SparseMap, o: *const Oracle, r: std.Random) !void {
     for (0..64) |_| {
         const x = pick(r);
         try testing.expectEqual(o.contains(x), m.contains(x));
+    }
+    try checkQueries(m, o, r);
+}
+
+/// Check rank, select, next/prev, min/max and both iterators.
+fn checkQueries(m: *const SparseMap, o: *const Oracle, r: std.Random) !void {
+    const n = o.iv.items.len;
+    try testing.expectEqual(if (n == 0) null else o.iv.items[0][0], m.minimum());
+    try testing.expectEqual(if (n == 0) null else o.iv.items[n - 1][1] - 1, m.maximum());
+    var probes: [72]u64 = undefined;
+    for (probes[0..64]) |*x| x.* = pick(r);
+    probes[64] = 0;
+    probes[65] = max_u64;
+    probes[66] = max_u64 - 1;
+    for (probes[67..]) |*x| x.* = if (n == 0) 0 else o.iv.items[r.uintLessThan(usize, n)][r.uintLessThan(usize, 2)];
+    for (probes) |x| {
+        try testing.expectEqual(o.rank(x), m.rank(x));
+        try testing.expectEqual(o.next(x), m.nextMember(x));
+        try testing.expectEqual(o.prev(x), m.prevMember(x));
+        const y = x +| r.uintLessThan(u64, 5000);
+        const set = o.rank(y) - o.rank(x) + @intFromBool(o.contains(y));
+        try testing.expectEqual(set, m.rankRange(x, y, true));
+        try testing.expectEqual((y - x + 1) - set, m.rankRange(x, y, false));
+    }
+    const card = o.cardinality();
+    var ks: [70]u64 = undefined;
+    for (ks[0..64]) |*k| k.* = if (card == 0) r.int(u64) else r.uintLessThan(u64, card);
+    ks[64] = 0;
+    ks[65] = card;
+    ks[66] = card -| 1;
+    ks[67] = max_u64;
+    ks[68] = max_u64 - 1 - card;
+    ks[69] = max_u64 - 2 - card;
+    for (ks) |k| {
+        try testing.expectEqual(o.select1(k), m.select(k, true));
+        try testing.expectEqual(o.select0(k), m.select(k, false));
+    }
+    // The first and last few thousand members through both iterators.
+    var it = m.iterator();
+    var x: ?u64 = o.next(0);
+    for (0..3000) |_| {
+        try testing.expectEqual(x, it.next());
+        x = if (x) |v| (if (v == max_u64 - 1) null else o.next(v + 1)) else null;
+    }
+    var rit = m.reverseIterator();
+    x = o.prev(max_u64);
+    for (0..3000) |_| {
+        try testing.expectEqual(x, rit.next());
+        x = if (x) |v| (if (v == 0) null else o.prev(v - 1)) else null;
     }
 }
 
@@ -273,4 +368,194 @@ fn rangeOpsAlloc(gpa: std.mem.Allocator) !void {
 
 test "range ops survive every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, rangeOpsAlloc, .{});
+}
+
+/// Build a random map and its oracle.
+fn randomMap(m: *SparseMap, o: *Oracle, r: std.Random, ops: usize) !void {
+    for (0..ops) |_| try randomOp(m, o, r);
+}
+
+test "set ops and fused cardinalities match the oracle" {
+    var prng = std.Random.DefaultPrng.init(0x5e7);
+    const r = prng.random();
+    const ops = [_]sm.Op{ .@"and", .@"or", .andnot, .xor };
+    for (0..40) |_| {
+        var a = SparseMap.init(testing.allocator);
+        defer a.deinit();
+        var b = SparseMap.init(testing.allocator);
+        defer b.deinit();
+        var oa: Oracle = .{};
+        defer oa.deinit();
+        var ob: Oracle = .{};
+        defer ob.deinit();
+        try randomMap(&a, &oa, r, r.uintLessThan(usize, 40));
+        try randomMap(&b, &ob, r, r.uintLessThan(usize, 40));
+        for (ops) |op| {
+            // The oracle result: oa op ob, one interval of ob at a time is
+            // not enough for AND, so rebuild it from the cut points.
+            var want: Oracle = .{};
+            defer want.deinit();
+            try oracleCombine(&want, &oa, &ob, op);
+            var got = try SparseMap.combine(testing.allocator, &a, &b, op);
+            defer got.deinit();
+            try checkAgainst(&got, &want, r);
+            const card = want.cardinality();
+            switch (op) {
+                .@"and" => try testing.expectEqual(card, SparseMap.intersectionCardinality(&a, &b)),
+                .@"or" => try testing.expectEqual(card, SparseMap.unionCardinality(&a, &b)),
+                .andnot => try testing.expectEqual(card, SparseMap.differenceCardinality(&a, &b)),
+                .xor => try testing.expectEqual(card, SparseMap.xorCardinality(&a, &b)),
+            }
+            var inplace = try a.clone(testing.allocator);
+            defer inplace.deinit();
+            switch (op) {
+                .@"and" => try inplace.intersectWith(&b),
+                .@"or" => try inplace.unionWith(&b),
+                .andnot => try inplace.differenceWith(&b),
+                .xor => try inplace.symmetricDifferenceWith(&b),
+            }
+            try testing.expect(inplace.equals(&got));
+        }
+        const inter = SparseMap.intersectionCardinality(&a, &b);
+        try testing.expectEqual(inter != 0, SparseMap.intersects(&a, &b));
+        try testing.expectEqual(inter == a.cardinality(), SparseMap.isSubset(&a, &b));
+        try testing.expect(SparseMap.isSubset(&a, &a));
+        try testing.expect(a.equals(&a));
+        try testing.expectEqual(oracleEq(&oa, &ob), a.equals(&b));
+    }
+}
+
+test "in-place set ops with self as the other operand" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    try m.addRange(10, 5000);
+    _ = try m.add(1 << 50);
+    try m.unionWith(&m);
+    try testing.expectEqual(@as(u64, 4991), m.cardinality());
+    try m.intersectWith(&m);
+    try testing.expectEqual(@as(u64, 4991), m.cardinality());
+    try m.symmetricDifferenceWith(&m);
+    try testing.expect(m.isEmpty() and m.validate());
+}
+
+fn oracleEq(a: *const Oracle, b: *const Oracle) bool {
+    if (a.iv.items.len != b.iv.items.len) return false;
+    for (a.iv.items, b.iv.items) |x, y| if (x[0] != y[0] or x[1] != y[1]) return false;
+    return true;
+}
+
+/// want = a op b, computed interval by interval through Oracle.apply.
+fn oracleCombine(want: *Oracle, a: *const Oracle, b: *const Oracle, op: sm.Op) !void {
+    for (a.iv.items) |v| try want.apply(v[0], v[1], .@"or");
+    switch (op) {
+        .@"or", .andnot, .xor => for (b.iv.items) |v| try want.apply(v[0], v[1], op),
+        .@"and" => {
+            var nb: Oracle = .{};
+            defer nb.deinit();
+            // a AND b = a ANDNOT (complement of b).
+            try nb.apply(0, max_u64, .@"or");
+            for (b.iv.items) |v| try nb.apply(v[0], v[1], .andnot);
+            for (nb.iv.items) |v| try want.apply(v[0], v[1], .andnot);
+        },
+    }
+}
+
+fn setOpsAlloc(gpa: std.mem.Allocator) !void {
+    var a = SparseMap.init(gpa);
+    defer a.deinit();
+    var b = SparseMap.init(gpa);
+    defer b.deinit();
+    try a.addRange(0, 10000);
+    _ = try a.add(1 << 44);
+    try b.addRange(5000, 1 << 33);
+    _ = try b.add(7);
+    _ = try b.remove(6000);
+    for ([_]sm.Op{ .@"and", .@"or", .andnot, .xor }) |op| {
+        var r = try SparseMap.combine(gpa, &a, &b, op);
+        r.deinit();
+    }
+    var c = try a.clone(gpa);
+    defer c.deinit();
+    try c.unionWith(&b);
+    try c.intersectWith(&a);
+    try c.symmetricDifferenceWith(&b);
+    try c.differenceWith(&a);
+    if (!c.validate()) return error.TestUnexpectedResult;
+}
+
+test "set ops survive every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, setOpsAlloc, .{});
+}
+
+test "iterators and toArray visit every member once" {
+    var prng = std.Random.DefaultPrng.init(0x17e7);
+    const r = prng.random();
+    for (0..30) |_| {
+        var m = SparseMap.init(testing.allocator);
+        defer m.deinit();
+        var o: Oracle = .{};
+        defer o.deinit();
+        for (0..60) |_| {
+            switch (r.uintLessThan(u8, 3)) {
+                0 => {
+                    const lo = pick(r);
+                    const hi = lo +| r.uintLessThan(u64, 5000);
+                    try m.addRange(lo, hi);
+                    if (lo < hi) try o.apply(lo, hi, .@"or");
+                },
+                else => {
+                    const x = @min(pick(r), max_u64 - 1);
+                    try testing.expectEqual(try o.add(x), try m.add(x));
+                },
+            }
+        }
+        const all = try m.toArray(testing.allocator);
+        defer testing.allocator.free(all);
+        try testing.expectEqual(m.cardinality(), all.len);
+        var it = m.iterator();
+        for (all, 0..) |v, i| {
+            try testing.expectEqual(v, it.next().?);
+            if (i > 0) try testing.expect(all[i - 1] < v);
+            try testing.expectEqual(@as(u64, i), m.rank(v));
+            try testing.expectEqual(v, m.select(i, true).?);
+        }
+        try testing.expectEqual(@as(?u64, null), it.next());
+        var rit = m.reverseIterator();
+        var i = all.len;
+        while (i > 0) {
+            i -= 1;
+            try testing.expectEqual(all[i], rit.next().?);
+        }
+        try testing.expectEqual(@as(?u64, null), rit.next());
+        var ranks: [16]u64 = undefined;
+        var got: [16]u64 = undefined;
+        var sel: [16]?u64 = undefined;
+        for (&ranks) |*q| q.* = pick(r);
+        m.rankMany(&ranks, &got);
+        for (ranks, got) |q, g| try testing.expectEqual(o.rank(q), g);
+        for (&ranks) |*q| q.* = r.uintLessThan(u64, m.cardinality() + 2);
+        m.selectMany(&ranks, &sel);
+        for (ranks, sel) |q, g| try testing.expectEqual(o.select1(q), g);
+    }
+}
+
+test "select0 on the empty map and around the top of the universe" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    try testing.expectEqual(@as(?u64, 0), m.select(0, false));
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.select(max_u64 - 1, false));
+    try testing.expectEqual(@as(?u64, null), m.select(max_u64, false));
+    try testing.expectEqual(@as(?u64, null), m.select(0, true));
+    try testing.expectEqual(@as(?u64, null), m.minimum());
+    try testing.expectEqual(@as(u64, 0), m.rank(max_u64));
+    _ = try m.add(max_u64 - 1);
+    _ = try m.add(0);
+    try testing.expectEqual(@as(?u64, 1), m.select(0, false));
+    try testing.expectEqual(@as(?u64, max_u64 - 2), m.select(max_u64 - 3, false));
+    try testing.expectEqual(@as(?u64, null), m.select(max_u64 - 2, false));
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.maximum());
+    try testing.expectEqual(@as(u64, 2), m.rankRange(0, max_u64, true));
+    try testing.expectEqual(max_u64 - 2, m.rankRange(0, max_u64, false));
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.prevMember(max_u64));
+    try testing.expectEqual(@as(?u64, null), m.nextMember(max_u64));
 }
