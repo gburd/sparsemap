@@ -601,6 +601,7 @@ fn allocOpOnce(gpa: std.mem.Allocator, a_s: *Subject, b_s: *Subject, op: AllocOp
         checks += 1;
         if (knownOomDamage(&a)) {
             oom_damaged += 1;
+            damaged_by_op[@intFromEnum(op)] += 1;
             return true;
         }
         try checkInvariants(gpa, &a);
@@ -617,6 +618,9 @@ fn allocOpOnce(gpa: std.mem.Allocator, a_s: *Subject, b_s: *Subject, op: AllocOp
         return true;
     }
 }
+
+/// oom-damaged, split by the operation that returned the error.
+var damaged_by_op = [_]u64{0} ** std.enums.values(AllocOp).len;
 
 fn allocOpsRound(gpa: std.mem.Allocator, rnd: std.Random) !void {
     const profile = rnd.enumValue(Profile);
@@ -691,5 +695,8 @@ pub fn main(init: std.process.Init) !void {
         if (elapsed >= seconds or checks >= max_checks) break;
     }
     if (debug_alloc.deinit() == .leak) fail("allocator reports a leak", .{});
+    for (std.enums.values(AllocOp), damaged_by_op) |op, n| {
+        if (n > 0) std.debug.print("oom-damaged after {s}: {d}\n", .{ @tagName(op), n });
+    }
     std.debug.print("DONE seed 0x{x} rounds {d} checks {d} oom-recoveries {d} oom-damaged {d} noncanonical-compacts {d} failures 0\n", .{ seed, round_no + 1, checks, oom_failures, oom_damaged, noncanonical });
 }
