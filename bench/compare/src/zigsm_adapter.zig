@@ -3,9 +3,10 @@
 //! `remove`, `contains`, `cardinality`, `clone(gpa)`, the allocating
 //! `unionOf`/`intersectionOf`/`differenceOf(gpa, a, b)` and the fused
 //! `unionCardinality`/`intersectionCardinality`/`differenceCardinality(a,
-//! b)`; and against what its brief promises next: `rank(x)` (members <
-//! x), `select(n, true)` (?u64), `nextMember`, `iterator().next()`,
-//! `serializedSize`, `serialize(slice)`, `deserialize(gpa, bytes)`.
+//! b)`, `rank(x)` (members < x), `select(n, true)` (?u64),
+//! `nextMember(x)` (smallest member >= x), `iterator().next()`; and
+//! against what its brief promises next: `serializedSize`,
+//! `serialize(slice)`, `deserialize(gpa, bytes)`.
 //!
 //! The port is being written while this harness is, so every call is
 //! wired only when the port declares it (`@hasDecl`), and a row whose
@@ -81,16 +82,11 @@ pub fn Adapter(comptime mod: type) type {
             return self.m.select(k, true) orelse std.math.maxInt(u64);
         }
 
-        /// Smallest member >= x.  The brief's nextMember mirrors C's
-        /// sm_next_member (strictly greater than its argument); the
-        /// adapter asks for > x - 1, and for x == 0 checks 0 itself.
+        /// Smallest member >= x: the port's nextMember is inclusive
+        /// (unlike C's sm_next_member, which is strictly greater).
         pub fn next(self: *const Self, x: u64) ?u64 {
             if (!has_next) unreachable;
-            if (x == 0) {
-                if (self.m.contains(0)) return 0;
-                return self.m.nextMember(0);
-            }
-            return self.m.nextMember(x - 1);
+            return self.m.nextMember(x);
         }
 
         pub fn iterSum(self: *const Self) u64 {
