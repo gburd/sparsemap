@@ -844,6 +844,7 @@ pub const SparseMap = struct {
     /// Flip bit `x` to `value`; the caller has checked it differs.
     fn setBit(self: *SparseMap, x: u64, value: bool) Error!void {
         if (try self.setBitInPlace(x, value)) return;
+        if (value and try self.insertBitWindow(x)) return;
         var r: RangeSource = .{ .lo = x, .hi = x + 1 };
         try self.rewrite(&r, if (value) .@"or" else .andnot, x >> 11, (x >> 11) + 1);
     }
@@ -903,6 +904,51 @@ pub const SparseMap = struct {
         @memcpy(self.words.items[off..][0..n], buf[0..n]);
         self.entries.items(.desc)[i] = new_desc;
         self.bumpCard(i, value);
+        return true;
+    }
+
+    /// Add `x` as a new bitmap entry when its window has no entry and x is
+    /// not the window's first bit (a lone first bit is a run of one, which
+    /// may merge with a run before it).  One move of the later entries
+    /// and one pass over their directory counts; no builder.  Returns
+    /// false, having changed nothing, when the general path is needed.
+    fn insertBitWindow(self: *SparseMap, x: u64) Error!bool {
+        const rel = x % window_bits;
+        if (rel == 0) return false;
+        const wstart = x - rel;
+        var k: usize = 0;
+        if (self.findEntry(x)) |i| {
+            if (self.entryAt(i).lastWindow() >= wstart >> 11) return false;
+            k = i + 1;
+        }
+        try self.maybeCompact();
+        const n = self.entries.len;
+        try self.entries.ensureTotalCapacity(self.gpa, n + 1);
+        try self.blocks.ensureTotalCapacity(self.gpa, blockCount(n + 1));
+        try self.words.ensureUnusedCapacity(self.gpa, 1);
+
+        // Later entries move up one; their counts become absolute (one
+        // more member below them) for rebuildDirectory.
+        const before = self.cumAt(k);
+        self.entries.len = n + 1;
+        var sl = self.entries.slice();
+        inline for (.{ .start, .desc, .aux }) |fld| {
+            const items = sl.items(fld);
+            std.mem.copyBackwards(u64, items[k + 1 ..][0 .. n - k], items[k..][0 .. n - k]);
+        }
+        const cum = sl.items(.cum);
+        var j = n;
+        while (j > k) : (j -= 1) cum[j] = cum[j - 1] + self.blocks.items[(j - 1) / block_len] + 1;
+        const s: u6 = @intCast(rel >> 6);
+        sl.set(k, .{
+            .start = wstart,
+            .desc = @as(u64, 0b10) << (s * 2),
+            .aux = self.words.items.len,
+            .cum = before,
+        });
+        self.words.appendAssumeCapacity(@as(u64, 1) << @intCast(rel & 63));
+        self.total += 1;
+        self.rebuildDirectory(k);
         return true;
     }
 
