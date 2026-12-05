@@ -196,6 +196,76 @@ const Builder = struct {
     }
 };
 
+/// Feeds a Builder members given as ascending runs and words at any bit
+/// position, buffering the one window that is still filling.  `shifted`
+/// uses it, because its output windows do not line up with its input's.
+/// Every call must place bits above everything placed before.
+const Placer = struct {
+    b: *Builder,
+    /// Index of the buffered window.
+    win: u64 = 0,
+    buf: Window = @splat(0),
+    dirty: bool = false,
+
+    fn flushWindow(p: *Placer) Error!void {
+        if (!p.dirty) return;
+        try p.b.pushWindow(p.win << 11, &p.buf);
+        p.buf = @splat(0);
+        p.dirty = false;
+    }
+
+    fn goTo(p: *Placer, win: u64) Error!void {
+        if (p.dirty and win != p.win) try p.flushWindow();
+        p.win = win;
+    }
+
+    /// Place the members [lo, hi), lo < hi <= maxInt(u64).  Whole windows
+    /// go to the builder as one run, so a 2^43-bit range costs O(1).
+    fn range(p: *Placer, lo: u64, hi: u64) Error!void {
+        var x = lo;
+        while (x < hi) {
+            const base = x & ~(window_bits - 1);
+            if (x == base and hi - x >= window_bits) {
+                // Everything placed so far lies below x, so in an
+                // earlier window than the run.
+                const n = (hi - x) & ~(window_bits - 1);
+                try p.flushWindow();
+                try p.b.pushRun(x, n);
+                x += n;
+                continue;
+            }
+            try p.goTo(base >> 11);
+            const end = @min(hi - base, window_bits);
+            setBits(&p.buf, @intCast(x - base), @intCast(end));
+            p.dirty = true;
+            x = base + end;
+        }
+    }
+
+    /// OR the 64 bits of `w` into positions [pos, pos + 64).  Every set
+    /// bit of `w` must land on a position <= max_member.
+    fn word(p: *Placer, pos: u64, w: u64) Error!void {
+        const sh: u6 = @truncate(pos);
+        const at = pos - sh;
+        try p.aligned(at, w << sh);
+        if (sh == 0) return;
+        const high = w >> @intCast(64 - @as(u7, sh));
+        if (high != 0) try p.aligned(at + 64, high);
+    }
+
+    fn aligned(p: *Placer, at: u64, w: u64) Error!void {
+        if (w == 0) return;
+        try p.goTo(at >> 11);
+        p.buf[@intCast((at >> 6) & 31)] |= w;
+        p.dirty = true;
+    }
+
+    fn finish(p: *Placer) Error!void {
+        try p.flushWindow();
+        try p.b.finish();
+    }
+};
+
 /// Number of windows in the universe: 2^53.  Window indices fit a u64
 /// with room to spare, so window arithmetic never wraps.
 const window_count: u64 = 1 << 53;
@@ -927,6 +997,137 @@ pub const SparseMap = struct {
         if (self.windowPrev(e, rel)) |p| return e.start + p;
         if (i == 0) return null;
         return self.entryMax(self.entryAt(i - 1));
+    }
+
+    /// The smallest non-member >= `x`.  Never fails, because maxInt(u64)
+    /// is never a member.  O(log entries + entries the members from x on
+    /// cross without a gap).
+    fn nextAbsent(self: *const SparseMap, x: u64) u64 {
+        var i = self.findEntry(x) orelse return x;
+        const starts = self.entries.items(.start);
+        var pos = x;
+        while (true) {
+            const e = self.entryAt(i);
+            const rel = pos - e.start;
+            if (e.isRun()) {
+                if (rel >= e.aux) return pos;
+                pos = e.start + e.aux;
+            } else {
+                if (rel >= window_bits) return pos;
+                if (self.windowNextZero(e, rel)) |r| return e.start + r;
+                // Not the top window: its last bit is never set.
+                pos = e.start + window_bits;
+            }
+            i += 1;
+            if (i == starts.len or starts[i] != pos) return pos;
+        }
+    }
+
+    /// First unset window position >= rel in bitmap entry `e`.
+    fn windowNextZero(self: *const SparseMap, e: Entry, rel: u64) ?u64 {
+        var s: u6 = @intCast(rel >> 6);
+        var w = ~self.slotWord(e, s) & (@as(u64, std.math.maxInt(u64)) << @intCast(rel & 63));
+        while (w == 0) {
+            if (s == 31) return null;
+            s += 1;
+            w = ~self.slotWord(e, s);
+        }
+        return @as(u64, s) * 64 + @ctz(w);
+    }
+
+    /// The smallest position >= `x` whose membership is `value`, where a
+    /// non-member answer must be a valid member index (<= max_member).
+    fn nextWith(self: *const SparseMap, x: u64, value: bool) ?u64 {
+        if (value) return self.nextMember(x);
+        const y = self.nextAbsent(x);
+        return if (y <= max_member) y else null;
+    }
+
+    /// The first position p >= `start` such that the `len` positions
+    /// [p, p + len) all have membership `value`, or null, like the C
+    /// sm_span.  As in C, an unset span may end on maxInt(u64), which is
+    /// never a member, but never starts there, and len 0 gives the first
+    /// position >= start with membership `value`.  Costs O(log entries)
+    /// for each maximal run of `value` that is too short.
+    pub fn span(self: *const SparseMap, start: u64, len: u64, value: bool) ?u64 {
+        var p = self.nextWith(start, value) orelse return null;
+        while (true) {
+            // The run of `value` at p ends at q; an unset run past the
+            // last member reaches 2^64.
+            const q: ?u64 = if (value) self.nextAbsent(p) else self.nextMember(p);
+            const end = q orelse {
+                if (len == 0 or len - 1 <= std.math.maxInt(u64) - p) return p;
+                return null;
+            };
+            if (end - p >= len) return p;
+            p = self.nextWith(end, value) orelse return null;
+        }
+    }
+
+    /// A new map, allocated from `gpa`, holding every member x of this map
+    /// moved to x + offset; members that would fall below 0 are dropped.
+    /// The result is the C sm_offset result.  Errors: OutOfRange when the
+    /// largest member would reach maxInt(u64) or beyond, failing the whole
+    /// shift as C does (C sets errno ERANGE); OutOfMemory.  Where C returns
+    /// NULL for an empty result (no members, or all shifted below 0), this
+    /// returns an empty map.  The input never changes.  O(entries + mixed
+    /// words); a run costs O(1) however long it is.  The caller owns the
+    /// result.
+    pub fn shifted(self: *const SparseMap, gpa: Allocator, offset: i64) AddError!SparseMap {
+        const top = self.maximum() orelse return SparseMap.init(gpa);
+        if (offset == 0) return self.clone(gpa);
+        if (offset > 0 and top >= std.math.maxInt(u64) - @as(u64, @intCast(offset))) {
+            return error.OutOfRange;
+        }
+        var b: Builder = .{ .gpa = gpa };
+        defer b.deinit();
+        var p: Placer = .{ .b = &b };
+        const off: i128 = offset;
+        for (0..self.entries.len) |i| {
+            const e = self.entryAt(i);
+            if (e.isRun()) {
+                const hi = @as(i128, e.start) + @as(i128, e.aux) + off;
+                if (hi <= 0) continue;
+                const lo = @max(@as(i128, e.start) + off, 0);
+                try p.range(@intCast(lo), @intCast(hi));
+                continue;
+            }
+            for (0..window_words) |s| {
+                const w = self.slotWord(e, @intCast(s));
+                if (w == 0) continue;
+                const pos = @as(i128, e.start) + @as(i128, @intCast(s * 64)) + off;
+                if (pos <= -64) continue;
+                if (pos < 0) {
+                    try p.word(0, w >> @intCast(-pos));
+                } else try p.word(@intCast(pos), w);
+            }
+        }
+        try p.finish();
+        return fromBuilder(gpa, &b);
+    }
+
+    /// Move every member >= `idx` into a new map allocated from this map's
+    /// allocator, which the caller owns; this map keeps the members below
+    /// `idx`.  As in the C sm_split, idx == maxInt(u64) (never a member)
+    /// asks for a median split: the new map takes the members from
+    /// select(cardinality / 2) on, and a map with fewer than two members
+    /// is left whole.  On OutOfMemory nothing changes.  O(entries).
+    pub fn split(self: *SparseMap, idx: u64) Error!SparseMap {
+        var at = idx;
+        if (idx == std.math.maxInt(u64)) {
+            if (self.total < 2) return SparseMap.init(self.gpa);
+            at = self.select1(self.total / 2).?;
+        }
+        var b: Builder = .{ .gpa = self.gpa };
+        defer b.deinit();
+        var mc = MapCursor.init(self, at >> 11);
+        var r: RangeSource = .{ .lo = at, .hi = std.math.maxInt(u64) };
+        try merge(&b, &mc, &r, .@"and", at >> 11, window_count);
+        try b.finish();
+        var upper = try fromBuilder(self.gpa, &b);
+        errdefer upper.deinit();
+        try self.removeRange(at, std.math.maxInt(u64));
+        return upper;
     }
 
     /// First set window position >= rel in bitmap entry `e`.
