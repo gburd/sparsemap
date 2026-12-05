@@ -1035,3 +1035,69 @@ test "split matches the oracle, including the median split" {
         try checkAgainst(&hi, &want_hi, r);
     }
 }
+
+// ---- fromSorted and addSorted.
+
+/// The oracle for an ascending list, built in one pass.
+fn oracleFromSorted(xs: []const u64) !Oracle {
+    var o: Oracle = .{};
+    errdefer o.deinit();
+    for (xs) |x| {
+        const n = o.iv.items.len;
+        if (n > 0 and o.iv.items[n - 1][1] >= x) {
+            o.iv.items[n - 1][1] = @max(o.iv.items[n - 1][1], x + 1);
+        } else try o.iv.append(testing.allocator, .{ x, x + 1 });
+    }
+    return o;
+}
+
+test "fromSorted and addSorted match add, and reject bad input" {
+    var prng = std.Random.DefaultPrng.init(0xf5);
+    const r = prng.random();
+    for (0..40) |_| {
+        var xs: std.ArrayList(u64) = .empty;
+        defer xs.deinit(testing.allocator);
+        for (0..r.uintLessThan(usize, 600)) |_| {
+            var x = pick(r);
+            if (x == max_u64) x -= 1;
+            try xs.append(testing.allocator, x);
+            // Dense stretches, so whole windows and runs appear.
+            if (r.uintLessThan(u8, 40) == 0) {
+                for (0..r.uintLessThan(u64, 4500)) |k| try xs.append(testing.allocator, @min(x +| k, max_u64 - 1));
+            }
+        }
+        std.mem.sort(u64, xs.items, {}, std.sort.asc(u64));
+        var want = SparseMap.init(testing.allocator);
+        defer want.deinit();
+        for (xs.items) |x| _ = try want.add(x);
+        var o = try oracleFromSorted(xs.items);
+        defer o.deinit();
+        var got = try SparseMap.fromSorted(testing.allocator, xs.items);
+        defer got.deinit();
+        try checkAgainst(&got, &o, r);
+        try testing.expect(got.equals(&want));
+        // addSorted onto a non-empty map.
+        var base = SparseMap.init(testing.allocator);
+        defer base.deinit();
+        var ob: Oracle = .{};
+        defer ob.deinit();
+        try randomMap(&base, &ob, r, 10);
+        try base.addSorted(xs.items);
+        var both: Oracle = .{};
+        defer both.deinit();
+        try oracleCombine(&both, &ob, &o, .@"or");
+        try checkAgainst(&base, &both, r);
+    }
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    _ = try m.add(9);
+    try testing.expectError(error.Unsorted, SparseMap.fromSorted(testing.allocator, &.{ 1, 5, 4 }));
+    try testing.expectError(error.Unsorted, m.addSorted(&.{ 3000, 2999 }));
+    try testing.expectError(error.OutOfRange, m.addSorted(&.{ 1, max_u64 }));
+    try testing.expectEqual(@as(u64, 1), m.cardinality());
+    try m.addSorted(&.{ max_u64 - 1, max_u64 - 1 });
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.maximum());
+    var e = try SparseMap.fromSorted(testing.allocator, &.{});
+    defer e.deinit();
+    try testing.expect(e.isEmpty() and e.validate());
+}

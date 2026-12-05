@@ -38,6 +38,15 @@ pub const Error = error{OutOfMemory};
 /// the member universe (only maxInt(u64)).
 pub const AddError = error{ OutOfMemory, OutOfRange };
 
+/// Errors of `SparseMap.fromSorted` and `SparseMap.addSorted`.
+pub const SortedError = error{
+    OutOfMemory,
+    /// A value is maxInt(u64), which is never a member.
+    OutOfRange,
+    /// A value is smaller than the one before it.
+    Unsorted,
+};
+
 /// One element of the sorted entry array.
 const Entry = struct {
     /// First bit the entry covers; always a multiple of window_bits.
@@ -1380,6 +1389,47 @@ pub const SparseMap = struct {
         if (r.pos != body.len) return error.Corrupt;
         try b.finish();
         return fromBuilder(gpa, &b);
+    }
+
+    /// A new map, allocated from `gpa`, holding the values of `xs`, which
+    /// must be in ascending order; repeated values are allowed and count
+    /// once.  One pass through the builder: O(xs.len), no sorting and no
+    /// per-member search.  Errors: Unsorted when a value is smaller than
+    /// the one before it, OutOfRange for maxInt(u64), OutOfMemory; no map
+    /// is returned on error and nothing leaks.  The caller owns the result.
+    pub fn fromSorted(gpa: Allocator, xs: []const u64) SortedError!SparseMap {
+        var b: Builder = .{ .gpa = gpa };
+        defer b.deinit();
+        var win: Window = @splat(0);
+        // Index of the window `win` collects; valid once a value is seen.
+        var cur: u64 = 0;
+        for (xs, 0..) |x, i| {
+            if (i > 0 and x < xs[i - 1]) return error.Unsorted;
+            if (x > max_member) return error.OutOfRange;
+            if (i > 0 and x >> 11 != cur) {
+                try b.pushWindow(cur << 11, &win);
+                win = @splat(0);
+            }
+            cur = x >> 11;
+            win[@intCast((x >> 6) & 31)] |= @as(u64, 1) << @intCast(x & 63);
+        }
+        if (xs.len > 0) try b.pushWindow(cur << 11, &win);
+        try b.finish();
+        return fromBuilder(gpa, &b);
+    }
+
+    /// Add every value of `xs`, which must be ascending (repeats allowed),
+    /// like the C sm_add_many but without its sort.  Builds the values with
+    /// `fromSorted`, then merges once: O(xs.len + entries).  Errors as
+    /// `fromSorted`; on any error the map is unchanged.
+    pub fn addSorted(self: *SparseMap, xs: []const u64) SortedError!void {
+        var add_map = try fromSorted(self.gpa, xs);
+        defer add_map.deinit();
+        if (self.isEmpty()) {
+            self.takeFrom(&add_map);
+            return;
+        }
+        try self.unionWith(&add_map);
     }
 
     /// Move a builder's output into a new map owned by `gpa`.  The
