@@ -57,7 +57,8 @@ const Entry = struct {
     /// Bitmap: index of the first mixed word in the word pool.  Run: the
     /// number of set bits [start, start + aux), at least 1.
     aux: u64,
-    /// Members in all entries before this one (a prefix sum).
+    /// Members in the earlier entries of the same rank-directory block;
+    /// see `SparseMap.cumAt`.  The Builder stores the absolute count.
     cum: u64,
 
     fn isRun(e: Entry) bool {
@@ -676,8 +677,67 @@ fn decodeChunks(b: *Builder, r: *wire.Reader, count: u64) DecodeError!void {
 pub const SparseMap = struct {
     gpa: Allocator,
     entries: std.MultiArrayList(Entry) = .empty,
+    /// The mixed words of every bitmap entry.  An entry's words are
+    /// contiguous and in slot order, but entries need not be in pool
+    /// order: an entry that grows moves its words to the end, leaving
+    /// `garbage` words that no entry uses until the next compaction.
     words: std.ArrayList(u64) = .empty,
+    /// The rank directory: members in all entries before each block of
+    /// `block_len` entries.
+    blocks: std.ArrayList(u64) = .empty,
+    garbage: usize = 0,
     total: u64 = 0,
+
+    /// Entries per rank-directory block.  A point mutation updates at
+    /// most block_len local counts plus entries / block_len block counts.
+    const block_len = 256;
+
+    fn blockCount(n: usize) usize {
+        return (n + block_len - 1) / block_len;
+    }
+
+    /// Members in the entries before entry `i`; cumAt(len) is the
+    /// cardinality.  O(1).
+    fn cumAt(self: *const SparseMap, i: usize) u64 {
+        if (i == self.entries.len) return self.total;
+        return self.blocks.items[i / block_len] + self.entries.items(.cum)[i];
+    }
+
+    /// Record that entry `i` gained (up) or lost one member.
+    fn bumpCard(self: *SparseMap, i: usize, up: bool) void {
+        const delta: u64 = if (up) 1 else std.math.maxInt(u64);
+        const cum = self.entries.items(.cum);
+        const block_end = @min(cum.len, (i / block_len + 1) * block_len);
+        for (cum[i + 1 .. block_end]) |*c| c.* +%= delta;
+        for (self.blocks.items[i / block_len + 1 ..]) |*b| b.* +%= delta;
+        self.total +%= delta;
+    }
+
+    /// Rebuild the directory for entries from `from` on, whose `cum`
+    /// fields hold absolute counts; earlier entries must be unchanged.
+    /// The caller has reserved blockCount(len) blocks.
+    fn rebuildDirectory(self: *SparseMap, from: usize) void {
+        const n = self.entries.len;
+        self.blocks.items.len = blockCount(n);
+        const cum = self.entries.items(.cum);
+        for (from..n) |j| {
+            const k = j / block_len;
+            if (j % block_len == 0) self.blocks.items[k] = cum[j];
+            cum[j] -= self.blocks.items[k];
+        }
+    }
+
+    /// Repack the pool in entry order when more than a quarter of it is
+    /// garbage, so relocations cost O(1) amortized and the pool stays
+    /// within 4/3 of the live words.  Allocates the new pool first, so
+    /// OutOfMemory changes nothing.
+    fn maybeCompact(self: *SparseMap) Error!void {
+        if (self.garbage <= 64 or self.garbage * 4 <= self.words.items.len) return;
+        const fresh = try packPool(self.gpa, &self.entries, self.words.items, self.words.items.len - self.garbage);
+        self.words.deinit(self.gpa);
+        self.words = fresh;
+        self.garbage = 0;
+    }
 
     /// Create an empty map that allocates from `gpa`.  Does not allocate.
     pub fn init(gpa: Allocator) SparseMap {
@@ -688,6 +748,7 @@ pub const SparseMap = struct {
     pub fn deinit(self: *SparseMap) void {
         self.entries.deinit(self.gpa);
         self.words.deinit(self.gpa);
+        self.blocks.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -695,6 +756,8 @@ pub const SparseMap = struct {
     pub fn clear(self: *SparseMap) void {
         self.entries.clearRetainingCapacity();
         self.words.clearRetainingCapacity();
+        self.blocks.clearRetainingCapacity();
+        self.garbage = 0;
         self.total = 0;
     }
 
@@ -758,8 +821,10 @@ pub const SparseMap = struct {
 
     /// Add `x`.  Returns true when it was not already a member.
     /// Errors: OutOfRange for maxInt(u64), which is never a member (the
-    /// map is unchanged); OutOfMemory (the map is unchanged).
-    /// O(log entries) plus O(entries) to update the prefix sums.
+    /// map is unchanged); OutOfMemory (the map is unchanged).  When x's
+    /// window already holds a bitmap that stays one, O(log entries +
+    /// entries / 256 + 256) plus amortized O(1) pool work; otherwise (a
+    /// new window, a run, a window that becomes a run) O(entries).
     pub fn add(self: *SparseMap, x: u64) AddError!bool {
         if (x > max_member) return error.OutOfRange;
         if (self.contains(x)) return false;
@@ -767,9 +832,9 @@ pub const SparseMap = struct {
         return true;
     }
 
-    /// Remove `x`.  Returns true when it was a member.  Removing from the
-    /// middle of a run splits the run and can allocate; on OutOfMemory the
-    /// map is unchanged.  O(log entries) plus O(entries).
+    /// Remove `x`.  Returns true when it was a member.  Can allocate (to
+    /// split a run, or to give a bitmap one more mixed word); on
+    /// OutOfMemory the map is unchanged.  Cost as for `add`.
     pub fn remove(self: *SparseMap, x: u64) Error!bool {
         if (!self.contains(x)) return false;
         try self.setBit(x, false);
@@ -778,8 +843,67 @@ pub const SparseMap = struct {
 
     /// Flip bit `x` to `value`; the caller has checked it differs.
     fn setBit(self: *SparseMap, x: u64, value: bool) Error!void {
+        if (try self.setBitInPlace(x, value)) return;
         var r: RangeSource = .{ .lo = x, .hi = x + 1 };
         try self.rewrite(&r, if (value) .@"or" else .andnot, x >> 11, (x >> 11) + 1);
+    }
+
+    /// Flip bit `x` (the caller has checked it is not `value`) inside its
+    /// bitmap entry when the window stays a mixed bitmap: the descriptor
+    /// changes, and the entry's mixed words are rewritten in place or, if
+    /// it needs one more, moved to the end of the pool.  Returns false,
+    /// having changed nothing, when the general path is needed.
+    fn setBitInPlace(self: *SparseMap, x: u64, value: bool) Error!bool {
+        const i = self.findEntry(x) orelse return false;
+        const desc = self.entries.items(.desc)[i];
+        const rel = x - self.entries.items(.start)[i];
+        if (desc == run_tag or rel >= window_bits) return false;
+
+        // The new window as a descriptor plus mixed words.
+        const s: u6 = @intCast(rel >> 6);
+        const fb: u6 = s * 2 + 1;
+        const mm = mixedMask(desc);
+        const n_old: usize = @popCount(mm);
+        const aux: usize = @intCast(self.entries.items(.aux)[i]);
+        const old = self.words.items[aux..][0..n_old];
+        const at: usize = @popCount(mm & ((@as(u64, 1) << fb) - 1));
+        const was_mixed: usize = @intCast((mm >> fb) & 1);
+        const view: DescView = .{ .desc = desc, .mixed = old };
+        const w = view.word(mm, fb) ^ (@as(u64, 1) << @intCast(rel & 63));
+        const f = flagOf(w);
+        const new_desc = (desc & ~(@as(u64, 3) << (fb - 1))) | (f << (fb - 1));
+        var buf: [window_words]u64 = undefined;
+        @memcpy(buf[0..at], old[0..at]);
+        var n = at;
+        if (f == 0b10) {
+            buf[n] = w;
+            n += 1;
+        }
+        const rest = old[at + was_mixed ..];
+        @memcpy(buf[n..][0..rest.len], rest);
+        n += rest.len;
+        if (classify(new_desc, buf[0..n]) != .mixed) return false;
+
+        // Commit: reserve first, so OutOfMemory changes nothing.
+        try self.maybeCompact();
+        var off: usize = @intCast(self.entries.items(.aux)[i]);
+        if (n > n_old and off + n_old != self.words.items.len) {
+            try self.words.ensureUnusedCapacity(self.gpa, n);
+            self.garbage += n_old;
+            off = self.words.items.len;
+            self.words.items.len += n;
+            self.entries.items(.aux)[i] = off;
+        } else if (n > n_old) {
+            // The entry's words end the pool: grow them where they are.
+            try self.words.ensureUnusedCapacity(self.gpa, n - n_old);
+            self.words.items.len += n - n_old;
+        } else {
+            self.garbage += n_old - n;
+        }
+        @memcpy(self.words.items[off..][0..n], buf[0..n]);
+        self.entries.items(.desc)[i] = new_desc;
+        self.bumpCard(i, value);
+        return true;
     }
 
     /// Set every bit in [lo, hi).  The range is half open and hi is at
@@ -847,75 +971,62 @@ pub const SparseMap = struct {
         try b.pushDesc(e.start, e.desc, self.mixedWords(e));
     }
 
-    /// Replace entries [lo, hi) with the builder's output, moving the word
-    /// pool and fixing the word offsets and prefix sums of every later
-    /// entry.  Reserves all memory first, so OutOfMemory changes nothing.
+    /// Replace entries [lo, hi) with the builder's output.  The new
+    /// entries' words go to the end of the pool and the old ones become
+    /// garbage, so later entries keep their word offsets; the rank
+    /// directory is rebuilt from `lo`.  Reserves all memory first, so
+    /// OutOfMemory changes nothing.  O(entries from lo + output).
     fn splice(self: *SparseMap, lo: usize, hi: usize, b: *const Builder) Error!void {
+        try self.maybeCompact();
         const old_n = self.entries.len;
         const new_n = old_n - (hi - lo) + b.entries.items.len;
         try self.entries.ensureTotalCapacity(self.gpa, new_n);
-        const w_lo = self.wordOffsetAt(lo);
-        const w_hi = self.wordOffsetAt(hi);
+        try self.blocks.ensureTotalCapacity(self.gpa, blockCount(new_n));
         try self.words.ensureUnusedCapacity(self.gpa, b.words.items.len);
-        self.words.replaceRangeAssumeCapacity(w_lo, w_hi - w_lo, b.words.items);
 
-        const cum_lo = if (lo < old_n) self.entries.items(.cum)[lo] else self.total;
-        const cum_hi = if (hi < old_n) self.entries.items(.cum)[hi] else self.total;
-        const card_delta = b.card -% (cum_hi - cum_lo);
-        const word_delta = @as(u64, b.words.items.len) -% @as(u64, w_hi - w_lo);
+        const cum_lo = self.cumAt(lo);
+        const card_delta = b.card -% (self.cumAt(hi) - cum_lo);
+        for (self.entries.items(.desc)[lo..hi]) |d| {
+            if (d != run_tag) self.garbage += @intCast(mixedCount(d));
+        }
+        // Tail counts become absolute, for rebuildDirectory.
+        const cum = self.entries.items(.cum);
+        for (hi..old_n) |j| cum[j] = cum[j] +% self.blocks.items[j / block_len] +% card_delta;
+        const w_base = self.words.items.len;
+        self.words.appendSliceAssumeCapacity(b.words.items);
 
         // Move the tail, then write the new entries.
         const tail = old_n - hi;
         const dst = lo + b.entries.items.len;
         if (new_n > old_n) {
             self.entries.len = new_n;
-            const s = self.entries.slice();
-            inline for (.{ .start, .desc, .aux, .cum }) |f| {
-                const items = s.items(f);
+            const sl = self.entries.slice();
+            inline for (.{ .start, .desc, .aux, .cum }) |fld| {
+                const items = sl.items(fld);
                 std.mem.copyBackwards(u64, items[dst..][0..tail], items[hi..][0..tail]);
             }
         } else if (new_n < old_n) {
-            const s = self.entries.slice();
-            inline for (.{ .start, .desc, .aux, .cum }) |f| {
-                const items = s.items(f);
+            const sl = self.entries.slice();
+            inline for (.{ .start, .desc, .aux, .cum }) |fld| {
+                const items = sl.items(fld);
                 std.mem.copyForwards(u64, items[dst..][0..tail], items[hi..][0..tail]);
             }
             self.entries.len = new_n;
         }
-        var s = self.entries.slice();
-        for (b.entries.items, lo..) |e, i| {
+        var sl = self.entries.slice();
+        for (b.entries.items, lo..) |e, j| {
             var ne = e;
-            if (!ne.isRun()) ne.aux += w_lo;
+            if (!ne.isRun()) ne.aux += w_base;
             ne.cum += cum_lo;
-            s.set(i, ne);
-        }
-        const desc = s.items(.desc);
-        const aux = s.items(.aux);
-        const cum = s.items(.cum);
-        for (lo + b.entries.items.len..new_n) |i| {
-            cum[i] +%= card_delta;
-            if (desc[i] != run_tag) aux[i] +%= word_delta;
+            sl.set(j, ne);
         }
         self.total +%= card_delta;
-    }
-
-    /// Word-pool offset where entry `i`'s mixed words begin (or would
-    /// begin, for i == len or a run).
-    fn wordOffsetAt(self: *const SparseMap, i: usize) usize {
-        const desc = self.entries.items(.desc);
-        const aux = self.entries.items(.aux);
-        var j = i;
-        while (j < desc.len) : (j += 1) {
-            if (desc[j] != run_tag) return @intCast(aux[j]);
-        }
-        return self.words.items.len;
+        self.rebuildDirectory(lo);
     }
 
     /// Members held by entry `i`.
     fn entryCard(self: *const SparseMap, i: usize) u64 {
-        const cum = self.entries.items(.cum);
-        const next = if (i + 1 < cum.len) cum[i + 1] else self.total;
-        return next - cum[i];
+        return self.cumAt(i + 1) - self.cumAt(i);
     }
 
     /// Members of bitmap entry `e` at window positions below `rel`.
@@ -939,9 +1050,10 @@ pub const SparseMap = struct {
         const i = self.findEntry(x) orelse return 0;
         const e = self.entryAt(i);
         const rel = x - e.start;
-        if (e.isRun()) return e.cum + @min(rel, e.aux);
-        if (rel >= window_bits) return e.cum + self.entryCard(i);
-        return e.cum + self.windowRank(e, rel);
+        const before = self.cumAt(i);
+        if (e.isRun()) return before + @min(rel, e.aux);
+        if (rel >= window_bits) return self.cumAt(i + 1);
+        return before + self.windowRank(e, rel);
     }
 
     /// The number of positions in the inclusive range [lo, hi] whose
@@ -976,43 +1088,42 @@ pub const SparseMap = struct {
 
     fn select1(self: *const SparseMap, n: u64) ?u64 {
         if (n >= self.total) return null;
-        const cum = self.entries.items(.cum);
         // Last entry whose prefix count is <= n.
         var lo: usize = 0;
-        var hi: usize = cum.len;
+        var hi: usize = self.entries.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (cum[mid] <= n) lo = mid + 1 else hi = mid;
+            if (self.cumAt(mid) <= n) lo = mid + 1 else hi = mid;
         }
         const e = self.entryAt(lo - 1);
-        const k = n - e.cum;
+        const k = n - self.cumAt(lo - 1);
         if (e.isRun()) return e.start + k;
         return e.start + self.windowSelect(e, k, true);
     }
 
     fn select0(self: *const SparseMap, n: u64) ?u64 {
         const starts = self.entries.items(.start);
-        const cum = self.entries.items(.cum);
         // Last entry with at most n non-members before its start; the
-        // count start - cum never decreases from one entry to the next.
+        // count start - cumAt never decreases from one entry to the next.
         var lo: usize = 0;
         var hi: usize = starts.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (starts[mid] - cum[mid] <= n) lo = mid + 1 else hi = mid;
+            if (starts[mid] - self.cumAt(mid) <= n) lo = mid + 1 else hi = mid;
         }
         if (lo == 0) return if (n <= max_member) n else null;
         const i = lo - 1;
         const e = self.entryAt(i);
+        const before = self.cumAt(i);
         const card = self.entryCard(i);
-        const k = n - (e.start - e.cum);
+        const k = n - (e.start - before);
         if (!e.isRun() and k < window_bits - card) {
             const x = e.start + self.windowSelect(e, k, false);
             return if (x <= max_member) x else null;
         }
         // Past the entry: n non-members and every member up to here lie
         // below the answer.
-        const x = std.math.add(u64, n, e.cum + card) catch return null;
+        const x = std.math.add(u64, n, before + card) catch return null;
         return if (x <= max_member) x else null;
     }
 
@@ -1531,8 +1642,11 @@ pub const SparseMap = struct {
     /// builder is left empty.
     fn fromBuilder(gpa: Allocator, b: *Builder) Error!SparseMap {
         var m = SparseMap.init(gpa);
+        errdefer m.deinit();
         try m.entries.ensureTotalCapacity(gpa, b.entries.items.len);
+        try m.blocks.ensureTotalCapacity(gpa, blockCount(b.entries.items.len));
         for (b.entries.items) |e| m.entries.appendAssumeCapacity(e);
+        m.rebuildDirectory(0);
         m.words = b.words;
         b.words = .empty;
         m.total = b.card;
@@ -1543,8 +1657,11 @@ pub const SparseMap = struct {
     fn takeFrom(self: *SparseMap, other: *SparseMap) void {
         self.entries.deinit(self.gpa);
         self.words.deinit(self.gpa);
+        self.blocks.deinit(self.gpa);
         self.entries = other.entries;
         self.words = other.words;
+        self.blocks = other.blocks;
+        self.garbage = other.garbage;
         self.total = other.total;
         other.* = SparseMap.init(other.gpa);
     }
@@ -1665,21 +1782,30 @@ pub const SparseMap = struct {
     }
 
     /// True when `a` and `b` hold the same members.  The representation is
-    /// canonical, so this compares the arrays directly: O(entries).
+    /// canonical, so this compares entries and their mixed words directly:
+    /// O(entries + mixed words).
     pub fn equals(a: *const SparseMap, b: *const SparseMap) bool {
         if (a.total != b.total or a.entries.len != b.entries.len) return false;
-        inline for (.{ .start, .desc, .aux }) |f| {
-            if (!std.mem.eql(u64, a.entries.items(f), b.entries.items(f))) return false;
+        if (!std.mem.eql(u64, a.entries.items(.start), b.entries.items(.start))) return false;
+        if (!std.mem.eql(u64, a.entries.items(.desc), b.entries.items(.desc))) return false;
+        for (0..a.entries.len) |i| {
+            const ea = a.entryAt(i);
+            const eb = b.entryAt(i);
+            if (ea.isRun()) {
+                if (ea.aux != eb.aux) return false;
+            } else if (!std.mem.eql(u64, a.mixedWords(ea), b.mixedWords(eb))) return false;
         }
-        return std.mem.eql(u64, a.words.items, b.words.items);
+        return true;
     }
 
     /// A deep copy allocated from `gpa`.  The caller owns it.
+    /// The copy's pool is packed, with no garbage.
     pub fn clone(self: *const SparseMap, gpa: Allocator) Error!SparseMap {
         var m = SparseMap.init(gpa);
         errdefer m.deinit();
         m.entries = try self.entries.clone(gpa);
-        m.words = try self.words.clone(gpa);
+        m.blocks = try self.blocks.clone(gpa);
+        m.words = try packPool(gpa, &m.entries, self.words.items, self.words.items.len - self.garbage);
         m.total = self.total;
         return m;
     }
@@ -1687,24 +1813,25 @@ pub const SparseMap = struct {
     /// Check every structural invariant; used by the tests and after
     /// decoding.  Returns false on the first violation.
     pub fn validate(self: *const SparseMap) bool {
-        var b: Builder = .{ .gpa = self.gpa };
-        defer b.deinit();
         var words: usize = 0;
         var card: u64 = 0;
         var prev_last: ?u64 = null;
-        for (0..self.entries.len) |i| {
+        const n = self.entries.len;
+        if (self.blocks.items.len != blockCount(n)) return false;
+        for (0..n) |i| {
             const e = self.entryAt(i);
             if (e.start % window_bits != 0) return false;
             if (prev_last) |p| if ((e.start >> 11) <= p) return false;
-            if (e.cum != card) return false;
+            if (i % block_len == 0 and e.cum != 0) return false;
+            if (self.cumAt(i) != card) return false;
             if (e.isRun()) {
                 if (e.aux == 0) return false;
                 if (e.aux - 1 > max_member - e.start) return false;
-                // A run must not be extendable by the next entry.
                 card += e.aux;
             } else {
                 if (e.desc & lo_bits & ~(e.desc >> 1) != 0) return false; // flag 01
-                if (e.aux != words) return false;
+                const len = mixedCount(e.desc);
+                if (e.aux > self.words.items.len or len > self.words.items.len - e.aux) return false;
                 const mixed = self.mixedWords(e);
                 for (mixed) |m| if (m == 0 or m == std.math.maxInt(u64)) return false;
                 if (classify(e.desc, mixed) != .mixed) return false;
@@ -1721,9 +1848,29 @@ pub const SparseMap = struct {
             }
             prev_last = e.lastWindow();
         }
-        return words == self.words.items.len and card == self.total;
+        // Note that this does not prove the entries' word ranges disjoint;
+        // an overlap would also break the live + garbage count, which is.
+        return words + self.garbage == self.words.items.len and card == self.total;
     }
 };
+
+/// A packed copy of the live mixed words in `words`, `live` of them, in
+/// entry order, with every bitmap entry's offset in `entries` rewritten
+/// to point into it.  Allocates before changing anything, so OutOfMemory
+/// leaves `entries` as it was.
+fn packPool(gpa: Allocator, entries: *std.MultiArrayList(Entry), words: []const u64, live: usize) Error!std.ArrayList(u64) {
+    var fresh: std.ArrayList(u64) = try .initCapacity(gpa, live);
+    const descs = entries.items(.desc);
+    const auxs = entries.items(.aux);
+    for (descs, auxs) |d, *a| {
+        if (d == run_tag) continue;
+        const n: usize = @intCast(mixedCount(d));
+        const off: usize = @intCast(a.*);
+        a.* = fresh.items.len;
+        fresh.appendSliceAssumeCapacity(words[off..][0..n]);
+    }
+    return fresh;
+}
 
 /// Expand a bitmap descriptor and its mixed words (starting at
 /// `mixed[0]`) into a full window.
