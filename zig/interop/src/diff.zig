@@ -626,7 +626,14 @@ const ops = struct {
         defer zr.deinit();
         var cr = try CMap.init();
         defer cr.deinit();
-        _ = try cl.split(at, &cr);
+        const cut = cl.split(at, &cr) catch |e| switch (e) {
+            error.SplitEnospc => return s.fail("c sm_split reported ENOSPC with room for the whole map", .{}),
+            else => return e,
+        };
+        // For a median split C returns the cut point (when it splits).
+        if (at == h.max_u64 and p.ca.cardinality() >= 2) {
+            try s.expectEq(?u64, p.za.select(p.za.cardinality() / 2, true), cut);
+        }
         try s.same("split low half", &zl, cl);
         try s.same("split high half", &zr, cr);
     }

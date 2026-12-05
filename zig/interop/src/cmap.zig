@@ -270,15 +270,21 @@ pub const CMap = struct {
     /// Returns sm_split's result: idx, or the median for idx == 2^64 - 1,
     /// or null when sm_split reports SM_IDX_MAX for a reason other than
     /// a full buffer.
-    pub fn split(self: *CMap, idx: u64, other: *CMap) Error!?u64 {
-        while (true) {
-            clearErrno();
-            const r = c.sm_split(self.p, idx, other.p);
-            if (r != idx_max) return r;
-            if (errno() != enospc) return null;
-            try other.grow();
-            try self.grow();
-        }
+    ///
+    /// Unlike the other mutations this cannot grow and retry: C 5.9.0's
+    /// sm_split can modify both maps before it reports ENOSPC, and can
+    /// report success with ENOSPC set and members in both maps (BUGS.md
+    /// C2).  So both buffers get room for the whole source plus 64 KiB
+    /// first, enough for the RLE separation, and an ENOSPC after that is
+    /// error.SplitEnospc rather than a silent retry.
+    pub fn split(self: *CMap, idx: u64, other: *CMap) (Error || error{SplitEnospc})!?u64 {
+        const room = c.sm_get_size(self.p) + (64 << 10);
+        self.p = c.sm_set_data_size(self.p, null, c.sm_get_size(self.p) + room) orelse return error.OutOfMemory;
+        other.p = c.sm_set_data_size(other.p, null, room) orelse return error.OutOfMemory;
+        clearErrno();
+        const r = c.sm_split(self.p, idx, other.p);
+        if (errno() == enospc) return error.SplitEnospc;
+        return if (r == idx_max) null else r;
     }
 };
 
