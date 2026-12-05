@@ -200,6 +200,13 @@ const Builder = struct {
         try b.pushDesc(start, desc, mixed[0..n]);
     }
 
+    /// Add the window `x op y`.
+    fn pushViews(b: *Builder, start: u64, op: Op, x: DescView, y: DescView) Error!void {
+        var buf: [window_words]u64 = undefined;
+        const v = combineViews(op, x, y, &buf);
+        try b.pushDesc(start, v.desc, v.mixed);
+    }
+
     fn finish(b: *Builder) Error!void {
         try b.flush();
     }
@@ -313,6 +320,7 @@ pub const Op = enum {
 const MapCursor = struct {
     m: *const SparseMap,
     i: usize,
+    tmp: [2]u64 = undefined,
 
     fn init(m: *const SparseMap, win: u64) MapCursor {
         var c: MapCursor = .{ .m = m, .i = 0 };
@@ -337,9 +345,15 @@ const MapCursor = struct {
         return .{ .kind = .bits, .end = win + 1 };
     }
 
-    /// The bits of window `win`, which `seg` just reported as `bits`.
-    fn window(c: *const MapCursor, win: u64) Window {
-        return c.m.windowOf(c.m.entryAt(c.i), win << 11);
+    /// Window `win`, which `seg` just reported as `bits`, as a descriptor
+    /// view.  The view may point into `c`, so it is valid until the next
+    /// call.
+    fn window(c: *MapCursor, win: u64) DescView {
+        const e = c.m.entryAt(c.i);
+        if (!e.isRun()) return .{ .desc = e.desc, .mixed = c.m.mixedWords(e) };
+        // The partial last window of a run: bits [0, n), 0 < n < 2048.
+        const n = e.aux - ((win << 11) - e.start);
+        return rangeView(0, @intCast(n), &c.tmp);
     }
 };
 
@@ -352,6 +366,7 @@ fn lastWindowOf(start: u64, desc: u64, aux: u64) u64 {
 const RangeSource = struct {
     lo: u64,
     hi: u64,
+    tmp: [2]u64 = undefined,
 
     fn seg(r: *RangeSource, win: u64) Seg {
         const first = r.lo >> 11;
@@ -364,23 +379,121 @@ const RangeSource = struct {
         return .{ .kind = .bits, .end = win + 1 };
     }
 
-    fn window(r: *const RangeSource, win: u64) Window {
-        var w: Window = @splat(0);
+    fn window(r: *RangeSource, win: u64) DescView {
         const base = win << 11;
         const a: usize = @intCast(@max(r.lo, base) - base);
         const b: usize = @intCast(@min(r.hi - base, window_bits));
-        setBits(&w, a, b);
-        return w;
+        return rangeView(a, b, &r.tmp);
     }
 };
 
-/// The window contents a source reports for `win`.
-fn sourceWindow(src: anytype, s: Seg, win: u64) Window {
+/// One window as a bitmap descriptor plus its mixed words in slot order,
+/// the form entries keep in the pool.  Merges work on views, so a window
+/// is never expanded to 32 words.
+const DescView = struct {
+    desc: u64,
+    mixed: []const u64,
+
+    /// Word `slot` (given as its flag bit 2 * slot + 1); `mm` is
+    /// mixedMask(desc).
+    fn word(v: DescView, mm: u64, flag_bit: u6) u64 {
+        const m = @as(u64, 1) << flag_bit;
+        if (mm & m != 0) return v.mixed[@popCount(mm & (m - 1))];
+        return if (v.desc & m != 0) std.math.maxInt(u64) else 0;
+    }
+};
+
+const all_ones_desc: u64 = std.math.maxInt(u64);
+
+/// The view of a window holding bits [a, b), a < b <= 2048, with its at
+/// most two mixed words in `tmp`.
+fn rangeView(a: usize, b: usize, tmp: *[2]u64) DescView {
+    var desc: u64 = 0;
+    var n: usize = 0;
+    var s = a / 64;
+    while (s * 64 < b) : (s += 1) {
+        const lo: u7 = @intCast(@max(a, s * 64) - s * 64);
+        const hi: u7 = @intCast(@min(b, s * 64 + 64) - s * 64);
+        const w = maskBits(lo, hi);
+        const f = flagOf(w);
+        desc |= f << @intCast(s * 2);
+        if (f == 0b10) {
+            tmp[n] = w;
+            n += 1;
+        }
+    }
+    return .{ .desc = desc, .mixed = tmp[0..n] };
+}
+
+/// Bits [lo, hi) of a word, lo < hi <= 64.
+fn maskBits(lo: u7, hi: u7) u64 {
+    const top: u64 = if (hi == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(hi)) - 1;
+    return top & (@as(u64, std.math.maxInt(u64)) << @intCast(lo));
+}
+
+/// The view a source reports for `win`.
+fn sourceView(src: anytype, s: Seg, win: u64) DescView {
     return switch (s.kind) {
-        .zero => @splat(0),
-        .ones => @splat(std.math.maxInt(u64)),
+        .zero => .{ .desc = 0, .mixed = &.{} },
+        .ones => .{ .desc = all_ones_desc, .mixed = &.{} },
         .bits => src.window(win),
     };
+}
+
+/// The flag bits (2 * slot + 1) of the slots where `op` can give a
+/// non-zero word, among the slots where x or y is mixed.
+fn activeSlots(op: Op, x: u64, y: u64) u64 {
+    const mixed = mixedMask(x) | mixedMask(y);
+    return mixed & switch (op) {
+        .@"and" => x & y,
+        .andnot => x,
+        .@"or", .xor => hi_bits,
+    };
+}
+
+/// The slots, as flag bits, where neither side is mixed and `op` of the
+/// two constant words is all ones.
+fn constOnes(op: Op, x: u64, y: u64) u64 {
+    const ones_x = x & hi_bits & (x << 1);
+    const ones_y = y & hi_bits & (y << 1);
+    return op.word(ones_x, ones_y) & hi_bits & ~(mixedMask(x) | mixedMask(y));
+}
+
+/// `x op y` as a view whose mixed words go to `buf`.  Slots where neither
+/// side is mixed combine their flags only; the rest combine words.
+fn combineViews(op: Op, x: DescView, y: DescView, buf: *[window_words]u64) DescView {
+    const ones = constOnes(op, x.desc, y.desc);
+    var desc = ones | (ones >> 1);
+    const mx = mixedMask(x.desc);
+    const my = mixedMask(y.desc);
+    var todo = activeSlots(op, x.desc, y.desc);
+    var n: usize = 0;
+    while (todo != 0) {
+        const fb: u6 = @intCast(@ctz(todo));
+        todo &= todo - 1;
+        const w = op.word(x.word(mx, fb), y.word(my, fb));
+        const f = flagOf(w);
+        desc |= f << (fb - 1);
+        if (f == 0b10) {
+            buf[n] = w;
+            n += 1;
+        }
+    }
+    return .{ .desc = desc, .mixed = buf[0..n] };
+}
+
+/// The number of bits set in `x op y`, without building it.
+fn countViews(op: Op, x: DescView, y: DescView) u64 {
+    var n: u64 = @as(u64, @popCount(constOnes(op, x.desc, y.desc))) * 64;
+    const mx = mixedMask(x.desc);
+    const my = mixedMask(y.desc);
+    var todo = activeSlots(op, x.desc, y.desc);
+    while (todo != 0) {
+        const fb: u6 = @intCast(@ctz(todo));
+        todo &= todo - 1;
+        n += @popCount(op.word(x.word(mx, fb), y.word(my, fb)));
+    }
+    return n;
 }
 
 /// Feed `a op b` over windows [win_lo, win_hi) to `sink` (a Builder or a
@@ -410,11 +523,7 @@ fn merge(sink: anytype, a: anytype, b: anytype, op: Op, win_lo: u64, win_hi: u64
             win = end;
             continue;
         }
-        const wa = sourceWindow(a, sa, win);
-        const wb = sourceWindow(b, sb, win);
-        var out: Window = undefined;
-        for (&out, wa, wb) |*o, x, y| o.* = op.word(x, y);
-        try sink.pushWindow(win << 11, &out);
+        try sink.pushViews(win << 11, op, sourceView(a, sa, win), sourceView(b, sb, win));
         win += 1;
     }
 }
@@ -434,9 +543,9 @@ const Counter = struct {
         c.count += len;
     }
 
-    fn pushWindow(c: *Counter, start: u64, w: *const Window) error{}!void {
+    fn pushViews(c: *Counter, start: u64, op: Op, x: DescView, y: DescView) error{}!void {
         _ = start;
-        for (w) |x| c.count += @popCount(x);
+        c.count += countViews(op, x, y);
     }
 };
 
@@ -634,20 +743,6 @@ pub const SparseMap = struct {
             },
             else => 0,
         };
-    }
-
-    /// The full contents of the window starting at `wstart`, which entry
-    /// `e` covers.
-    fn windowOf(self: *const SparseMap, e: Entry, wstart: u64) Window {
-        var w: Window = undefined;
-        if (e.isRun()) {
-            w = @splat(0);
-            const end_rel = e.aux - (wstart - e.start);
-            fillPrefix(&w, @intCast(@min(end_rel, window_bits)));
-            return w;
-        }
-        expandDesc(e.desc, self.words.items[@intCast(e.aux)..], &w);
-        return w;
     }
 
     /// True when `x` is a member.  O(log entries).
@@ -1676,13 +1771,6 @@ fn setBits(w: *Window, a: usize, b: usize) void {
         w[word] |= mask;
         i += n;
     }
-}
-
-/// Set bits [0, n) of `w`, n <= 2048.
-fn fillPrefix(w: *Window, n: usize) void {
-    const full = n / 64;
-    for (w[0..full]) |*x| x.* = std.math.maxInt(u64);
-    if (n % 64 != 0) w[full] = (@as(u64, 1) << @intCast(n % 64)) - 1;
 }
 
 test {
