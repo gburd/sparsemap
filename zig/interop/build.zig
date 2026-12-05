@@ -22,7 +22,8 @@ const examples: []const []const u8 = &.{ "quickstart", "posting_list" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
+    // The soak defaults to ReleaseSafe: fast, with every safety check on.
+    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimize mode of the soak (default ReleaseSafe)") orelse .ReleaseSafe;
 
     const test_step = b.step("test", "Wire tests, examples and a short soak");
     const wire_step = b.step("wire", "C<->Zig wire compatibility tests (Debug and ReleaseSafe)");
@@ -78,7 +79,8 @@ fn libModule(b: *std.Build, target: std.Build.ResolvedTarget, mode: std.builtin.
 }
 
 /// A module rooted at `root` that can import "sparsemap" (the Zig port)
-/// and "sm_c" (the translated sm.h), with sm.c compiled in.  The files
+/// and "sm_c" (the translated sm.h), with sm.c and src/shim.c compiled
+/// in.  The files
 /// under src/ import each other by name.
 fn harnessModule(
     b: *std.Build,
@@ -102,6 +104,7 @@ fn harnessModule(
         },
     });
     m.addCSourceFile(.{ .file = b.path("../../sm.c"), .flags = c_flags });
+    m.addCSourceFile(.{ .file = b.path("src/shim.c"), .flags = c_flags });
     m.addIncludePath(b.path("../.."));
     return m;
 }

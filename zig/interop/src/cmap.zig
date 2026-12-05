@@ -26,6 +26,12 @@ const enospc: c_int = @intFromEnum(std.posix.E.NOSPC);
 const einval: c_int = @intFromEnum(std.posix.E.INVAL);
 const erange: c_int = @intFromEnum(std.posix.E.RANGE);
 
+// The bool-taking sm.h calls go through src/shim.c, which takes an int:
+// see the comment there for the Zig 0.16.0 extern-bool problem.
+extern fn smx_rank(map: ?*c.sm_t, lo: u64, hi: u64, value: c_int) usize;
+extern fn smx_select(map: ?*c.sm_t, n: u64, value: c_int) u64;
+extern fn smx_span(map: ?*c.sm_t, start: u64, len: usize, value: c_int) u64;
+
 fn errno() c_int {
     return std.c._errno().*;
 }
@@ -146,17 +152,17 @@ pub const CMap = struct {
     /// Members below `x` (the exclusive rank1 of sm_rank_many).
     pub fn rank(self: CMap, x: u64) u64 {
         if (x == 0) return 0;
-        return c.sm_rank(self.p, 0, x - 1, true);
+        return smx_rank(self.p, 0, x - 1, 1);
     }
 
     /// sm_rank over the inclusive range [lo, hi].
     pub fn rankRange(self: CMap, lo: u64, hi: u64, value: bool) u64 {
-        return c.sm_rank(self.p, lo, hi, value);
+        return smx_rank(self.p, lo, hi, @intFromBool(value));
     }
 
     /// The n'th (0-based) position holding `value`, or null.
     pub fn select(self: CMap, n: u64, value: bool) ?u64 {
-        return found(c.sm_select(self.p, n, value));
+        return found(smx_select(self.p, n, @intFromBool(value)));
     }
 
     /// The lowest member >= x, or null (the Zig port's inclusive form;
@@ -186,7 +192,7 @@ pub const CMap = struct {
 
     /// First position >= start beginning `len` consecutive `value` bits.
     pub fn span(self: CMap, start: u64, len: usize, value: bool) ?u64 {
-        return found(c.sm_span(self.p, start, len, value));
+        return found(smx_span(self.p, start, len, @intFromBool(value)));
     }
 
     /// The C wire-format bytes; caller frees with `gpa`.

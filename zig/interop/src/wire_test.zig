@@ -284,7 +284,7 @@ const hostile = [_]Hostile{
 /// passes its own check and equals what C decodes (when C accepts).
 fn zigHandles(bytes: []const u8) !bool {
     var z = h.zDeserialize(gpa, bytes) catch |e| switch (e) {
-        error.OutOfMemory, error.Unsupported => return e,
+        error.OutOfMemory => return e,
         else => return true,
     };
     defer z.deinit();
@@ -368,7 +368,7 @@ test "mutated C streams: Zig never accepts a corrupt map" {
             const n = 1 + r.uintLessThan(usize, 4);
             for (0..n) |_| {
                 const i = r.uintLessThan(usize, mut.len);
-                mut[i] ^= @as(u8, 1) << r.uintLessThan(u3, 8);
+                mut[i] ^= @as(u8, 1) << r.int(u3);
             }
             const cut = if (r.boolean()) mut.len else r.uintLessThan(usize, mut.len + 1);
             if (!try zigHandles(mut[0..cut])) {

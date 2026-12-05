@@ -50,18 +50,21 @@ pub fn pick(r: std.Random) u64 {
 }
 
 /// A range length: short, window-sized, 5000, multi-window, 2^31 + 77,
-/// or 2^43 (whole runs of 2^32 windows).
+/// or (rarely) 2^43 and a bit more, whole runs of 2^32 windows.  The C
+/// library stores a 2^43-bit run as 4097 RLE chunks, and every C range
+/// operation on such a map rewrites all of them (about 30 ms locally),
+/// so the huge lengths are kept rare to leave the soak time for variety.
 pub fn pickLen(r: std.Random) u64 {
-    return switch (r.uintLessThan(u8, 12)) {
-        0, 1, 2 => 1 + r.uintLessThan(u64, 64),
-        3 => 2047 + r.uintLessThan(u64, 3),
-        4 => 5000,
-        5 => 4 * window,
-        6 => r.uintLessThan(u64, 20 * window),
-        7 => (1 << 31) + 77,
-        8 => 1 << 43,
-        9 => (1 << 43) + 1 + r.uintLessThan(u64, window),
-        else => r.uintLessThan(u64, 3 * window),
+    return switch (r.uintLessThan(u8, 64)) {
+        0 => 1 << 43,
+        1 => (1 << 43) + 1 + r.uintLessThan(u64, window),
+        2...5 => (1 << 31) + 77,
+        6...9 => 5000,
+        10...13 => 4 * window,
+        14...19 => 2047 + r.uintLessThan(u64, 3),
+        20...27 => r.uintLessThan(u64, 20 * window),
+        28...39 => r.uintLessThan(u64, 3 * window),
+        else => 1 + r.uintLessThan(u64, 64),
     };
 }
 
@@ -247,17 +250,14 @@ pub fn zSerialize(gpa: std.mem.Allocator, m: *const SparseMap) ![]u8 {
     if (comptime !(Feature.serialize.enabled() and Feature.serialized_size.enabled())) {
         return error.Unsupported;
     }
-    const n: usize = @intCast(m.serializedSize());
-    const buf = try gpa.alloc(u8, n);
+    // The allocating form, checked against serializeInto and serializedSize.
+    const buf = try m.serialize(gpa);
     errdefer gpa.free(buf);
-    const P = ParamType("serialize", 1);
-    if (P == *std.Io.Writer) {
-        var w: std.Io.Writer = .fixed(buf);
-        try unwrap(m.serialize(&w));
-        if (w.end != n) return error.SerializedSizeMismatch;
-    } else {
-        const len = try unwrap(m.serialize(buf));
-        if (@TypeOf(len) != void and len != n) return error.SerializedSizeMismatch;
+    if (buf.len != m.serializedSize()) return error.SerializedSizeMismatch;
+    const again = try gpa.alloc(u8, buf.len);
+    defer gpa.free(again);
+    if (m.serializeInto(again) != buf.len or !std.mem.eql(u8, again, buf)) {
+        return error.SerializeIntoMismatch;
     }
     return buf;
 }
