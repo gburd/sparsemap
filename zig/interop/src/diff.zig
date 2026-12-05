@@ -244,6 +244,7 @@ fn queryRank(s: *Soak, card: u64, value: bool) u64 {
 fn shapeInto(s: *Soak, z: *SparseMap, cm: *CMap) !void {
     z.clear();
     cm.clear();
+    if (s.r.uintLessThan(u8, 10) == 0) return manyWindows(s, z, cm);
     const kind = s.r.uintLessThan(u8, 9);
     const n = s.r.uintLessThan(usize, 40);
     for (0..n) |_| {
@@ -264,6 +265,30 @@ fn shapeInto(s: *Soak, z: *SparseMap, cm: *CMap) !void {
             _ = try cm.add(x);
         }
     }
+}
+
+/// A map of 300 to 3000 occupied windows (one member each, with empty
+/// windows between), so the Zig rank directory spans several blocks and
+/// point updates change the counts of later blocks.  Built with
+/// fromSorted / sm_add_many when the port has them.
+fn manyWindows(s: *Soak, z: *SparseMap, cm: *CMap) !void {
+    const n = 300 + s.r.uintLessThan(usize, 2700);
+    const xs = try s.gpa.alloc(u64, n);
+    defer s.gpa.free(xs);
+    const base = h.bases[s.r.uintLessThan(usize, 4)];
+    var win: u64 = 0;
+    for (xs) |*x| {
+        win += 1 + s.r.uintLessThan(u64, 3);
+        x.* = base + win * h.window + s.r.uintLessThan(u64, h.window);
+    }
+    if (comptime Feature.from_sorted.enabled()) {
+        var m = try SparseMap.fromSorted(s.gpa, xs);
+        std.mem.swap(SparseMap, z, &m);
+        m.deinit();
+    } else for (xs) |x| {
+        _ = try z.add(x);
+    }
+    try cm.addMany(xs);
 }
 
 /// One random operation on the pair.
