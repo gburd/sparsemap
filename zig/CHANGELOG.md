@@ -12,10 +12,11 @@ First release of the native Zig port.
   `addRange`, `removeRange`, `flipRange`), `contains`, `cardinality`,
   `minimum`, `maximum`, `rank`, `rankRange`, `rankMany`, `select` for
   members and non-members, `selectMany`, `nextMember`, `prevMember`,
-  forward and reverse iterators, `toArray`, `span`, set algebra in place
-  and allocating, fused cardinalities, `intersects`, `isSubset`,
-  `equals`, `shifted` (C `sm_offset`), `split` (C `sm_split`), `clone`
-  and `validate`.
+  forward and reverse iterators, `toArray`, `span`, `fromSorted` and
+  `addSorted` (a one-pass bulk build from ascending values), set algebra
+  in place and allocating, fused cardinalities, `intersects`,
+  `isSubset`, `equals`, `shifted` (C `sm_offset`), `split` (C
+  `sm_split`), `clone` and `validate`.
 - Wire format v2 in both directions: `serialize`, `serializeInto`,
   `serializedSize` and `deserialize`.  The writer is little-endian on
   every host and splits runs at 0x7FFFF800 bits as C 5.9 does; the

@@ -118,6 +118,7 @@ Everything lives in `sparsemap.SparseMap`.  `m` is a `*SparseMap` (or
 | size | `cardinality()`, `isEmpty()` | O(1). |
 | membership | `contains(x)` | O(log entries). |
 | point updates | `add(x) AddError!bool`, `remove(x) Error!bool` | Return whether the set changed.  `add(maxInt(u64))` is `error.OutOfRange`. |
+| bulk build | `fromSorted(gpa, xs) SortedError!SparseMap`, `addSorted(xs) SortedError!void` | `xs` ascending, repeats allowed; one pass, O(xs.len).  `error.Unsorted`, `error.OutOfRange`; on error nothing changes. |
 | ranges | `addRange(lo, hi)`, `removeRange(lo, hi)`, `flipRange(lo, hi)` | Half open, `lo >= hi` is a no-op.  Cost does not depend on the width. |
 | extremes | `minimum()`, `maximum()` | `?u64`, O(1). |
 | rank | `rank(x)`, `rankRange(lo, hi, value)`, `rankMany(xs, out)` | `rank` counts members below `x`; `rankRange` is the inclusive C `sm_rank`. |
@@ -134,9 +135,8 @@ Everything lives in `sparsemap.SparseMap`.  `m` is a `*SparseMap` (or
 | wire format | `serializedSize()`, `serializeInto(out) usize`, `serialize(gpa)`, `deserialize(gpa, bytes)` | See "Wire compatibility". |
 | self check | `validate()` | Checks every structural invariant; for tests. |
 
-Not implemented yet: a constructor from a sorted slice.  The C library's
-frozen Elias-Fano view (`sm_freeze`) and locator have no Zig
-counterpart.
+The C library's frozen Elias-Fano view (`sm_freeze`) and locator have
+no Zig counterpart.
 
 ## Member universe
 
@@ -177,7 +177,9 @@ uses a precise error set:
 
 - `Error = error{OutOfMemory}` for mutations that allocate.  On
   `OutOfMemory` the map is unchanged.
-- `AddError = error{ OutOfMemory, OutOfRange }` for `add`.
+- `AddError = error{ OutOfMemory, OutOfRange }` for `add` and `shifted`.
+- `SortedError = error{ OutOfMemory, OutOfRange, Unsorted }` for
+  `fromSorted` and `addSorted`.
 - `DecodeError = error{ TooShort, BadMagic, UnsupportedVersion, Corrupt,
   OutOfMemory }` for `deserialize`.
 
@@ -216,6 +218,7 @@ In this directory:
 
 ```sh
 zig build test        # unit and property tests, Debug, ReleaseSafe and ReleaseFast
+zig build bench -- <name>.pos.bin   # development timings on one dataset
 zig build test -Dtarget=s390x-linux -fqemu   # big-endian, needs qemu-user
 zig fmt --check .
 ```
@@ -226,6 +229,7 @@ is a separate package (the library itself never links C):
 ```sh
 zig build test                                 # wire tests, examples, 3 s soak
 zig build diff -- --seed 7 --seconds 600       # longer differential soak
+zig build c-bugs                               # known C library bugs (red until C is fixed)
 ```
 
 ## Versioning
