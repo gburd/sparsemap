@@ -1167,3 +1167,35 @@ fn everyOpAlloc(gpa: std.mem.Allocator) !void {
 test "every allocating op leaves the map unchanged on OutOfMemory" {
     try testing.checkAllAllocationFailures(testing.allocator, everyOpAlloc, .{});
 }
+
+test "point ops over many windows keep the rank directory and the pool exact" {
+    // About 1200 bitmap entries (several 256-entry directory blocks), then
+    // point ops that grow, shrink, empty and fill windows, which moves
+    // words to the end of the pool and forces compactions.
+    var prng = std.Random.DefaultPrng.init(0xd1c7);
+    const r = prng.random();
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    var xs: std.ArrayList(u64) = .empty;
+    defer xs.deinit(testing.allocator);
+    for (0..1200) |k| try xs.append(testing.allocator, k * 2048 * 3 + r.uintLessThan(u64, 2048));
+    try m.addSorted(xs.items);
+    var o = try oracleFromSorted(xs.items);
+    defer o.deinit();
+    for (0..6000) |step| {
+        const win = r.uintLessThan(u64, 1200 * 3);
+        const x = win * 2048 + switch (r.uintLessThan(u8, 3)) {
+            0 => r.uintLessThan(u64, 64),
+            1 => r.uintLessThan(u64, 2048),
+            else => 64 * r.uintLessThan(u64, 32),
+        };
+        if (r.uintLessThan(u8, 3) == 0) {
+            try testing.expectEqual(try o.remove(x), try m.remove(x));
+        } else try testing.expectEqual(try o.add(x), try m.add(x));
+        if (step % 500 == 0) try checkAgainst(&m, &o, r);
+    }
+    try checkAgainst(&m, &o, r);
+    var c = try m.clone(testing.allocator);
+    defer c.deinit();
+    try testing.expect(c.validate() and c.equals(&m));
+}
