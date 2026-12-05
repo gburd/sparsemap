@@ -68,6 +68,7 @@ const Op = enum {
     c_to_zig,
     clear,
     clone,
+    add_sorted,
 
     fn needs(op: Op) []const Feature {
         return switch (op) {
@@ -109,6 +110,7 @@ const Op = enum {
             .c_to_zig => &.{.deserialize},
             .clear => &.{.clear},
             .clone => &.{.clone},
+            .add_sorted => &.{ .add_sorted, .from_sorted },
         };
     }
 
@@ -137,6 +139,7 @@ const Op = enum {
             .shift, .split => 1,
             .serialize_to_c, .c_to_zig => 2,
             .clear, .clone => 1,
+            .add_sorted => 2,
         };
     }
 };
@@ -661,6 +664,49 @@ const ops = struct {
         var z = h.zDeserialize(s.gpa, bytes) catch |e| return s.fail("Zig rejects the C stream: {s}", .{@errorName(e)});
         defer z.deinit();
         try s.same("Zig decode of the C stream", &z, p.ca);
+    }
+
+    /// addSorted on A (and fromSorted for a fresh map) against C
+    /// sm_add_many_grow, with an ascending batch that may repeat values,
+    /// hit window edges and include 2^64 - 1 (rejected whole by both).
+    fn add_sorted(s: *Soak, p: *Pair) !void {
+        var xs: [48]u64 = undefined;
+        const n = s.r.uintLessThan(usize, xs.len + 1);
+        for (xs[0..n]) |*x| x.* = queryIndex(s, p);
+        if (n > 0 and s.r.uintLessThan(u8, 16) == 0) xs[s.r.uintLessThan(usize, n)] = h.max_u64;
+        if (n > 1 and s.r.boolean()) xs[1] = xs[0];
+        std.mem.sort(u64, xs[0..n], {}, std.sort.asc(u64));
+        const batch = xs[0..n];
+        const has_max = n > 0 and batch[n - 1] == h.max_u64;
+        s.note("addSorted({d} values from {d}, max included {})", .{ n, if (n > 0) batch[0] else 0, has_max });
+
+        // fromSorted builds the same set C builds from an empty map.
+        var cf = try CMap.init();
+        defer cf.deinit();
+        const cf_r = cf.addMany(batch);
+        if (SparseMap.fromSorted(s.gpa, batch)) |zf| {
+            var zfm = zf;
+            defer zfm.deinit();
+            _ = cf_r catch |e| return s.fail("fromSorted succeeded, sm_add_many failed: {s}", .{@errorName(e)});
+            try s.same("fromSorted vs sm_add_many", &zfm, cf);
+        } else |e| {
+            if (e == error.OutOfMemory) return e;
+            try s.expectEq(bool, e == error.OutOfRange and has_max, true);
+            if (cf_r) |_| return s.fail("fromSorted failed ({s}), sm_add_many succeeded", .{@errorName(e)}) else |_| {}
+        }
+
+        // addSorted into A: both succeed, or both reject the batch and
+        // leave A as it was.
+        const zr = p.za.addSorted(batch);
+        const cr = p.ca.addMany(batch);
+        if (zr) |_| {
+            _ = cr catch |e| return s.fail("addSorted succeeded, sm_add_many failed: {s}", .{@errorName(e)});
+        } else |e| {
+            if (e == error.OutOfMemory) return e;
+            try s.expectEq(bool, e == error.OutOfRange and has_max, true);
+            if (cr) |_| return s.fail("addSorted failed ({s}), sm_add_many succeeded", .{@errorName(e)}) else |_| {}
+        }
+        try s.same("after addSorted", &p.za, p.ca);
     }
 
     fn clear(s: *Soak, p: *Pair) !void {

@@ -68,6 +68,8 @@ pub const Feature = enum {
     serialize,
     deserialize,
     validate,
+    from_sorted,
+    add_sorted,
 
     /// The declaration name and parameter count (self included).
     pub fn decl(f: Feature) struct { []const u8, usize } {
@@ -116,6 +118,8 @@ pub const Feature = enum {
             .serialize => .{ "serialize", 2 },
             .deserialize => .{ "deserialize", 2 },
             .validate => .{ "validate", 1 },
+            .from_sorted => .{ "fromSorted", 2 },
+            .add_sorted => .{ "addSorted", 2 },
         };
     }
 
