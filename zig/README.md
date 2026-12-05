@@ -123,18 +123,19 @@ Everything lives in `sparsemap.SparseMap`.  `m` is a `*SparseMap` (or
 | rank | `rank(x)`, `rankRange(lo, hi, value)`, `rankMany(xs, out)` | `rank` counts members below `x`; `rankRange` is the inclusive C `sm_rank`. |
 | select | `select(n, value)`, `selectMany(ks, out)` | `?u64`; `value = false` selects non-members over [0, 2^64 - 1), like C 5.9. |
 | neighbours | `nextMember(x)`, `prevMember(x)` | Inclusive: the C `sm_next_member` / `sm_prev_member` are exclusive. |
+| spans | `span(start, len, value)` | `?u64`: the first `p >= start` with `len` positions of membership `value`, like C `sm_span`. |
 | iteration | `iterator()`, `reverseIterator()`, `toArray(gpa)` | `it.next() ?u64`.  The map must not change during iteration. |
 | set algebra, new map | `unionOf`, `intersectionOf`, `differenceOf`, `symmetricDifferenceOf` | `(gpa, a, b) Error!SparseMap`; also `combine(gpa, a, b, op)`. |
 | set algebra, in place | `unionWith`, `intersectWith`, `differenceWith`, `symmetricDifferenceWith` | `(other) Error!void`; `other` may be the map itself.  Also `combineWith`. |
 | fused cardinalities | `unionCardinality`, `intersectionCardinality`, `differenceCardinality`, `xorCardinality` | `(a, b) u64`, no allocation. |
 | comparisons | `intersects(a, b)`, `isSubset(a, b)`, `equals(a, b)` | No allocation. |
+| shift | `shifted(gpa, offset: i64) AddError!SparseMap` | A new map with every member moved by `offset` (C `sm_offset`); members below 0 are dropped, `error.OutOfRange` when one would reach 2^64 - 1. |
+| split | `split(idx) Error!SparseMap` | Moves the members `>= idx` into a new map (C `sm_split`); `idx = maxInt(u64)` splits at the median member. |
 | wire format | `serializedSize()`, `serializeInto(out) usize`, `serialize(gpa)`, `deserialize(gpa, bytes)` | See "Wire compatibility". |
 | self check | `validate()` | Checks every structural invariant; for tests. |
 
-Not implemented yet (they are on the port's to-do list, and the interop
-harness enables them as they land): `span`, `shifted` (C `sm_offset`),
-`split` (C `sm_split`), and a constructor from a sorted slice.  The C
-library's frozen Elias-Fano view (`sm_freeze`) and locator have no Zig
+Not implemented yet: a constructor from a sorted slice.  The C library's
+frozen Elias-Fano view (`sm_freeze`) and locator have no Zig
 counterpart.
 
 ## Member universe
