@@ -441,38 +441,38 @@ impl core::hash::Hasher for FnvHasher {
 #[test]
 fn runs_of_2_pow_32_windows_keep_their_length() {
     let half: u64 = 1 << 42; // 2^31 windows
-    let mut a = SparseMap::new();
-    a.chunks.insert(0, Chunk::Run(half / CHUNK_BITS));
-    let mut b = SparseMap::new();
-    b.chunks.insert(half, Chunk::Run(half / CHUNK_BITS));
+    let mut low = SparseMap::new();
+    low.chunks.insert(0, Chunk::Run(half / CHUNK_BITS));
+    let mut high = SparseMap::new();
+    high.chunks.insert(half, Chunk::Run(half / CHUNK_BITS));
 
     // Union merges the two runs into one of 2^32 windows.
-    let u = &a | &b;
-    assert_eq!(u.chunks.len(), 1);
-    assert!(matches!(u.chunks.get(&0), Some(Chunk::Run(n)) if *n == 1 << 32));
-    assert_eq!(u.cardinality(), 1 << 43);
-    assert_eq!(u.max(), Some((1 << 43) - 1));
-    assert!(u.contains((1 << 43) - 1));
-    assert!(!u.contains(1 << 43));
-    assert_eq!(u.rank(1 << 43), 1 << 43);
-    assert_eq!(u.select((1 << 43) - 1), Some((1 << 43) - 1));
+    let joined = &low | &high;
+    assert_eq!(joined.chunks.len(), 1);
+    assert!(matches!(joined.chunks.get(&0), Some(Chunk::Run(n)) if *n == 1 << 32));
+    assert_eq!(joined.cardinality(), 1 << 43);
+    assert_eq!(joined.max(), Some((1 << 43) - 1));
+    assert!(joined.contains((1 << 43) - 1));
+    assert!(!joined.contains(1 << 43));
+    assert_eq!(joined.rank(1 << 43), 1 << 43);
+    assert_eq!(joined.select((1 << 43) - 1), Some((1 << 43) - 1));
 
     // The wire round trip writes the run as C does, as 0x7FFFF800-bit
     // RLE chunks, and reads it back as the same single run.
-    let bytes = u.to_bytes();
+    let bytes = joined.to_bytes();
     let back = SparseMap::from_bytes(&bytes).expect("a 2^43-bit run is valid");
-    assert_eq!(back, u);
+    assert_eq!(back, joined);
 
     // Clearing a bit in the middle of the long run splits it exactly.
-    let mut s = u.clone();
-    assert!(s.remove(half + 5));
-    assert_eq!(s.cardinality(), (1 << 43) - 1);
-    assert!(!s.contains(half + 5));
-    assert!(s.contains(half + 4) && s.contains(half + 6));
-    assert!(matches!(s.chunks.get(&0), Some(Chunk::Run(n)) if *n == half / CHUNK_BITS));
+    let mut split = joined.clone();
+    assert!(split.remove(half + 5));
+    assert_eq!(split.cardinality(), (1 << 43) - 1);
+    assert!(!split.contains(half + 5));
+    assert!(split.contains(half + 4) && split.contains(half + 6));
+    assert!(matches!(split.chunks.get(&0), Some(Chunk::Run(n)) if *n == half / CHUNK_BITS));
 
     // Insert-promotion coalesces across a gap window into one long run.
-    let mut t = s.clone();
-    assert!(t.insert(half + 5));
-    assert_eq!(t, u);
+    let mut rejoined = split.clone();
+    assert!(rejoined.insert(half + 5));
+    assert_eq!(rejoined, joined);
 }
