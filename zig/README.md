@@ -14,7 +14,8 @@ Long runs cost almost nothing.  A run of set bits that starts on a
 `addRange(0, 1 << 43)` stores one entry, and set algebra combines two
 runs in O(1) however long they are.  Scattered members cost a 2-bit flag
 per 64-bit word of their window, plus the words that are neither all
-zeros nor all ones.  DESIGN.md describes the layout.
+zeros nor all ones.  [DESIGN.md](DESIGN.md) describes the layout, the
+invariants, the algorithms and the porting decisions.
 
 ## Install
 
@@ -203,10 +204,12 @@ safe; any mutation needs exclusive access.
 
 Queries are a binary search over the entries plus O(1) work inside a
 window (`contains`, `rank`, `select`, `nextMember`), and `cardinality`,
-`minimum` and `maximum` are O(1).  Point updates are O(log entries) to
-find the window plus O(entries) to maintain the prefix sums that make
-`rank` and `select` logarithmic.  Set operations and fused
-cardinalities walk both entry arrays once.
+`minimum` and `maximum` are O(1).  A point update inside a window that
+stays a bitmap is O(log entries) plus a bounded update of a blocked rank
+directory; one that creates or removes an entry moves the later
+entries.  Set operations and fused cardinalities walk both entry arrays
+once.  `fromSorted` builds a map in one pass.  DESIGN.md has the full
+cost table and development timings from a shared, noisy host.
 
 No benchmark results are published for the Zig port yet.  The
 comparison against the C library runs on dedicated hardware before a
