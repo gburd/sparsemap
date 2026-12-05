@@ -13,8 +13,9 @@
 //! the operation with its arguments, and both answers, and exits 1.
 //!
 //! C's buffer-full condition (ENOSPC) is "grow and retry" (cmap.zig),
-//! never a mismatch.  Only the Zig public API and the C public API
-//! (sm.h) are used.
+//! never a mismatch, except for sm_split, which gets room up front
+//! because it is not atomic on ENOSPC (BUGS.md C2).  Only the Zig public
+//! API and the C public API (sm.h) are used.
 
 const std = @import("std");
 const h = @import("harness.zig");
@@ -270,7 +271,7 @@ fn shapeInto(s: *Soak, z: *SparseMap, cm: *CMap) !void {
 /// A map of 300 to 3000 occupied windows (one member each, with empty
 /// windows between), so the Zig rank directory spans several blocks and
 /// point updates change the counts of later blocks.  Built with
-/// fromSorted / sm_add_many when the port has them.
+/// fromSorted and sm_add_many.
 fn manyWindows(s: *Soak, z: *SparseMap, cm: *CMap) !void {
     const n = 300 + s.r.uintLessThan(usize, 2700);
     const xs = try s.gpa.alloc(u64, n);
@@ -281,13 +282,9 @@ fn manyWindows(s: *Soak, z: *SparseMap, cm: *CMap) !void {
         win += 1 + s.r.uintLessThan(u64, 3);
         x.* = base + win * h.window + s.r.uintLessThan(u64, h.window);
     }
-    if (comptime Feature.from_sorted.enabled()) {
-        var m = try SparseMap.fromSorted(s.gpa, xs);
-        std.mem.swap(SparseMap, z, &m);
-        m.deinit();
-    } else for (xs) |x| {
-        _ = try z.add(x);
-    }
+    var m = try SparseMap.fromSorted(s.gpa, xs);
+    std.mem.swap(SparseMap, z, &m);
+    m.deinit();
     try cm.addMany(xs);
 }
 
@@ -492,7 +489,7 @@ const ops = struct {
         s.note("span({d}, {d}, {})", .{ start, len, value });
         // C walks select by select; keep the cost bounded on huge maps.
         if (!value and p.ca.cardinality() > 1 << 20) return;
-        try s.expectEq(?u64, try h.zSpan(&p.za, start, len, value), p.ca.span(start, @intCast(len), value));
+        try s.expectEq(?u64, p.za.span(start, len, value), p.ca.span(start, @intCast(len), value));
     }
 
     fn iterate(s: *Soak, p: *Pair) !void {
@@ -625,7 +622,7 @@ const ops = struct {
         };
         const off = if (s.r.boolean()) mag else -mag;
         s.note("shifted({d})", .{off});
-        const zr = h.zShifted(s.gpa, &p.za, off);
+        const zr = p.za.shifted(s.gpa, off);
         const cr = p.ca.shifted(off);
         if (cr) |cm| {
             var cv = cm;
@@ -650,7 +647,7 @@ const ops = struct {
         defer zl.deinit();
         var cl = try p.ca.clone();
         defer cl.deinit();
-        var zr = try h.zSplit(s.gpa, &zl, at);
+        var zr = try zl.split(at);
         defer zr.deinit();
         var cr = try CMap.init();
         defer cr.deinit();
@@ -686,7 +683,7 @@ const ops = struct {
         const bytes = try p.ca.serialize(s.gpa);
         defer s.gpa.free(bytes);
         if (big) refwire.swapEndian(bytes);
-        var z = h.zDeserialize(s.gpa, bytes) catch |e| return s.fail("Zig rejects the C stream: {s}", .{@errorName(e)});
+        var z = SparseMap.deserialize(s.gpa, bytes) catch |e| return s.fail("Zig rejects the C stream: {s}", .{@errorName(e)});
         defer z.deinit();
         try s.same("Zig decode of the C stream", &z, p.ca);
     }

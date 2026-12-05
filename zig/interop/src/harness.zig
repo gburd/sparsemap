@@ -2,8 +2,7 @@
 //! the interesting regions of the universe, value pickers biased to
 //! window edges, exact member comparison of a Zig map against a C map
 //! (run by run, so a 2^43-bit run costs O(log) queries, not 2^43), and
-//! adapters for the Zig API calls whose exact signature WP-Z is still
-//! settling.
+//! a checked Zig serializer.
 
 const std = @import("std");
 const sparsemap = @import("sparsemap");
@@ -167,11 +166,7 @@ pub fn compare(gpa: std.mem.Allocator, s: *Scratch, z: *const SparseMap, cm: CMa
     if (!z.validate()) return error.ZigInvalid;
     if (!cm.validate()) return error.CInvalid;
     try cRuns(gpa, cm, &s.cr);
-    if (comptime Feature.select.enabled()) {
-        try zigRuns(gpa, z, &s.zr);
-    } else {
-        try zigRunsByContains(gpa, z, s.cr.items, &s.zr);
-    }
+    try zigRuns(gpa, z, &s.zr);
     const zc = z.cardinality();
     const cc = cm.cardinality();
     const n = @max(s.zr.items.len, s.cr.items.len);
@@ -185,27 +180,10 @@ pub fn compare(gpa: std.mem.Allocator, s: *Scratch, z: *const SparseMap, cm: CMa
     return null;
 }
 
-/// Before the port has select: confirm each C run in the Zig map by
-/// contains() at its edges and a sample inside, and report the run as
-/// the Zig map's when all hold (a broken one as an empty run).  Weaker
-/// than `zigRuns`; the cardinality check in `compare` covers the rest.
-fn zigRunsByContains(gpa: std.mem.Allocator, z: *const SparseMap, c_runs: []const Run, out: *std.ArrayList(Run)) !void {
-    out.clearRetainingCapacity();
-    for (c_runs) |r| {
-        const len = r.hi - r.lo;
-        var ok = z.contains(r.lo) and z.contains(r.hi - 1) and !z.contains(r.hi);
-        if (r.lo > 0) ok = ok and !z.contains(r.lo - 1);
-        var k: u64 = 1;
-        while (ok and k < len) : (k = k *| 3) ok = z.contains(r.lo + k);
-        try out.append(gpa, if (ok) r else .{ .lo = r.lo, .hi = r.lo });
-    }
-}
-
 /// Walk both maps member by member (Zig iterator against C
 /// sm_next_member with a cursor); true when they agree.  For maps of at
 /// most `limit` members; larger maps are compared by `compare` alone.
 pub fn sameMemberWalk(z: *const SparseMap, cm: CMap, limit: u64) bool {
-    if (comptime !Feature.iterator.enabled()) return true;
     if (z.cardinality() > limit) return true;
     var it = z.iterator();
     var cur: cmap.c.sm_cursor_t = .{ .offset = std.math.maxInt(usize), .start_idx = 0, .prev_offset = std.math.maxInt(usize) };
@@ -219,38 +197,10 @@ pub fn sameMemberWalk(z: *const SparseMap, cm: CMap, limit: u64) bool {
     }
 }
 
-// ---------------------------------------------------------------------
-// Adapters for API calls whose signature may vary while WP-Z lands it.
-// Each returns error.Unsupported when the call is not present.
-// ---------------------------------------------------------------------
-
-pub const AdapterError = error{Unsupported};
-
-fn ParamType(comptime name: []const u8, comptime i: usize) type {
-    return @typeInfo(@TypeOf(@field(SparseMap, name))).@"fn".params[i].type.?;
-}
-
-/// Unwrap an error union or pass a plain value through.
-fn unwrap(v: anytype) !Payload(@TypeOf(v)) {
-    if (@typeInfo(@TypeOf(v)) == .error_union) return v;
-    return v;
-}
-
-fn Payload(comptime T: type) type {
-    return switch (@typeInfo(T)) {
-        .error_union => |eu| eu.payload,
-        else => T,
-    };
-}
-
 /// Serialize with the Zig writer into a fresh buffer owned by the
-/// caller.  Supports serialize(self, []u8) returning the length (plain
-/// or error union) and serialize(self, *std.Io.Writer).
+/// caller, checking that `serialize`, `serializeInto` and
+/// `serializedSize` agree.
 pub fn zSerialize(gpa: std.mem.Allocator, m: *const SparseMap) ![]u8 {
-    if (comptime !(Feature.serialize.enabled() and Feature.serialized_size.enabled())) {
-        return error.Unsupported;
-    }
-    // The allocating form, checked against serializeInto and serializedSize.
     const buf = try m.serialize(gpa);
     errdefer gpa.free(buf);
     if (buf.len != m.serializedSize()) return error.SerializedSizeMismatch;
@@ -260,43 +210,4 @@ pub fn zSerialize(gpa: std.mem.Allocator, m: *const SparseMap) ![]u8 {
         return error.SerializeIntoMismatch;
     }
     return buf;
-}
-
-/// Decode with the Zig reader.  The caller owns the result.
-pub fn zDeserialize(gpa: std.mem.Allocator, bytes: []const u8) !SparseMap {
-    if (comptime !Feature.deserialize.enabled()) return error.Unsupported;
-    return SparseMap.deserialize(gpa, bytes);
-}
-
-/// The Zig map shifted by `offset`, as a new map owned by the caller.
-/// Supports shifted(self, i64) and shifted(self, Allocator, i64).
-pub fn zShifted(gpa: std.mem.Allocator, m: *const SparseMap, offset: i64) !SparseMap {
-    if (comptime !@hasDecl(SparseMap, "shifted")) return error.Unsupported;
-    const info = @typeInfo(@TypeOf(SparseMap.shifted)).@"fn";
-    if (info.params.len == 3) return unwrap(m.shifted(gpa, offset));
-    return unwrap(m.shifted(offset));
-}
-
-/// Split the Zig map at `idx`: `m` keeps the members below `idx`, the
-/// returned map (owned by the caller) gets the rest.  Supports
-/// split(self, idx) -> SparseMap, split(self, Allocator, idx) ->
-/// SparseMap and split(self, idx, *SparseMap).
-pub fn zSplit(gpa: std.mem.Allocator, m: *SparseMap, idx: u64) !SparseMap {
-    if (comptime !@hasDecl(SparseMap, "split")) return error.Unsupported;
-    const info = @typeInfo(@TypeOf(SparseMap.split)).@"fn";
-    if (info.params.len == 3 and info.params[2].type.? == *SparseMap) {
-        var other = SparseMap.init(gpa);
-        errdefer other.deinit();
-        _ = try unwrap(m.split(idx, &other));
-        return other;
-    }
-    if (info.params.len == 3) return unwrap(m.split(gpa, idx));
-    return unwrap(m.split(idx));
-}
-
-/// span(start, len, value) on the Zig map, or error.Unsupported.
-pub fn zSpan(m: *const SparseMap, start: u64, len: u64, value: bool) !?u64 {
-    if (comptime !@hasDecl(SparseMap, "span")) return error.Unsupported;
-    const L = ParamType("span", 2);
-    return unwrap(m.span(start, @as(L, @intCast(len)), value));
 }

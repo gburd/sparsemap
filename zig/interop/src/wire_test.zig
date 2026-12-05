@@ -17,7 +17,6 @@ const h = @import("harness.zig");
 const refwire = @import("refwire.zig");
 const CMap = h.CMap;
 const SparseMap = h.SparseMap;
-const Feature = h.Feature;
 
 const gpa = testing.allocator;
 
@@ -101,8 +100,7 @@ fn buildC(s: Shape) !CMap {
     return m;
 }
 
-/// Build `s` through the Zig API, or error.Unsupported when a step needs
-/// an operation the port does not have yet.
+/// Build `s` through the Zig API.
 fn buildZig(s: Shape) !SparseMap {
     var m = SparseMap.init(gpa);
     errdefer m.deinit();
@@ -113,10 +111,9 @@ fn buildZig(s: Shape) !SparseMap {
             _ = try m.add(x);
         },
         .shift => |off| {
-            var n = try h.zShifted(gpa, &m, off);
+            const n = try m.shifted(gpa, off);
             m.deinit();
             m = n;
-            _ = &n;
         },
     };
     return m;
@@ -139,17 +136,13 @@ test "Zig builds the same members as C for every shape" {
     for (shapes) |shape| {
         var c = try buildC(shape);
         defer c.deinit();
-        var z = buildZig(shape) catch |e| {
-            if (e == error.Unsupported) continue;
-            return e;
-        };
+        var z = try buildZig(shape);
         defer z.deinit();
         try expectSame(&s, "build", shape.name, &z, c);
     }
 }
 
 test "C streams decode in Zig to the same members (both byte orders)" {
-    if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     var s: h.Scratch = .{};
     defer s.deinit(gpa);
     for (shapes) |shape| {
@@ -159,7 +152,7 @@ test "C streams decode in Zig to the same members (both byte orders)" {
         defer gpa.free(bytes);
         for ([_]bool{ false, true }) |big| {
             if (big) refwire.swapEndian(bytes);
-            var z = h.zDeserialize(gpa, bytes) catch |e| {
+            var z = SparseMap.deserialize(gpa, bytes) catch |e| {
                 std.debug.print("shape '{s}' big={}: Zig rejects C stream: {s}\n", .{ shape.name, big, @errorName(e) });
                 return e;
             };
@@ -170,16 +163,10 @@ test "C streams decode in Zig to the same members (both byte orders)" {
 }
 
 test "Zig streams decode in C to the same members (both byte orders)" {
-    if (comptime !(Feature.serialize.enabled() and Feature.serialized_size.enabled())) {
-        return error.SkipZigTest;
-    }
     var s: h.Scratch = .{};
     defer s.deinit(gpa);
     for (shapes) |shape| {
-        var z = buildZig(shape) catch |e| {
-            if (e == error.Unsupported) continue;
-            return e;
-        };
+        var z = try buildZig(shape);
         defer z.deinit();
         const bytes = try h.zSerialize(gpa, &z);
         defer gpa.free(bytes);
@@ -198,9 +185,6 @@ test "Zig streams decode in C to the same members (both byte orders)" {
 }
 
 test "C stream -> Zig -> Zig stream -> C keeps every member" {
-    if (comptime !(Feature.deserialize.enabled() and Feature.serialize.enabled())) {
-        return error.SkipZigTest;
-    }
     var s: h.Scratch = .{};
     defer s.deinit(gpa);
     for (shapes) |shape| {
@@ -208,7 +192,7 @@ test "C stream -> Zig -> Zig stream -> C keeps every member" {
         defer c.deinit();
         const cb = try c.serialize(gpa);
         defer gpa.free(cb);
-        var z = try h.zDeserialize(gpa, cb);
+        var z = try SparseMap.deserialize(gpa, cb);
         defer z.deinit();
         const zb = try h.zSerialize(gpa, &z);
         defer gpa.free(zb);
@@ -216,7 +200,7 @@ test "C stream -> Zig -> Zig stream -> C keeps every member" {
         defer c2.deinit();
         try testing.expect(c.equals(c2));
         // Decoding the Zig stream in Zig gives back an equal map.
-        var z2 = try h.zDeserialize(gpa, zb);
+        var z2 = try SparseMap.deserialize(gpa, zb);
         defer z2.deinit();
         try testing.expect(z.equals(&z2));
         try expectSame(&s, "round trip", shape.name, &z2, c2);
@@ -282,7 +266,7 @@ const hostile = [_]Hostile{
 /// sparse chunk with a reduced-capacity flag below a data slot), the
 /// Zig map is held to the independent reference reader instead.
 fn zigHandles(bytes: []const u8) !bool {
-    var z = h.zDeserialize(gpa, bytes) catch |e| switch (e) {
+    var z = SparseMap.deserialize(gpa, bytes) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => return true,
     };
@@ -308,7 +292,6 @@ fn sameAsReference(s: *h.Scratch, z: *const SparseMap, bytes: []const u8) !bool 
 }
 
 test "hostile streams: C and Zig both reject" {
-    if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     for (hostile) |hc| {
@@ -321,7 +304,7 @@ test "hostile streams: C and Zig both reject" {
                 std.debug.print("hostile '{s}' big={}: C accepts (fix the case)\n", .{ hc.name, big });
                 return error.TestUnexpectedResult;
             }
-            if (h.zDeserialize(gpa, buf.items)) |z| {
+            if (SparseMap.deserialize(gpa, buf.items)) |z| {
                 var zz = z;
                 zz.deinit();
                 std.debug.print("hostile '{s}' big={}: Zig accepts, C rejects\n", .{ hc.name, big });
@@ -348,7 +331,6 @@ test "a NONE flag below a data slot (C1): Zig rejects or matches the reference r
 }
 
 test "valid hand-built streams near the top decode identically" {
-    if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     const ok = [_]Hostile{
@@ -374,7 +356,7 @@ test "valid hand-built streams near the top decode identically" {
                 return error.TestUnexpectedResult;
             };
             defer c.deinit();
-            var z = h.zDeserialize(gpa, buf.items) catch |e| {
+            var z = SparseMap.deserialize(gpa, buf.items) catch |e| {
                 std.debug.print("'{s}' big={}: Zig rejects a stream C accepts: {s}\n", .{ hc.name, big, @errorName(e) });
                 return e;
             };
@@ -387,7 +369,6 @@ test "valid hand-built streams near the top decode identically" {
 }
 
 test "mutated C streams: Zig never accepts a corrupt map" {
-    if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xbadc0de);
     const r = prng.random();
     for (shapes) |shape| {
@@ -414,7 +395,6 @@ test "mutated C streams: Zig never accepts a corrupt map" {
 }
 
 test "every Zig error is a precise DecodeError" {
-    if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     const cases = [_]struct { bytes: []const u8, want: []const u8 }{
         .{ .bytes = "", .want = "TooShort" },
         .{ .bytes = "sm1", .want = "TooShort" },
@@ -422,7 +402,7 @@ test "every Zig error is a precise DecodeError" {
         .{ .bytes = "sm10\x03\x01\x00\x00" ++ "\x00" ** 16, .want = "UnsupportedVersion" },
     };
     for (cases) |cs| {
-        if (h.zDeserialize(gpa, cs.bytes)) |z| {
+        if (SparseMap.deserialize(gpa, cs.bytes)) |z| {
             var zz = z;
             zz.deinit();
             return error.TestUnexpectedResult;
