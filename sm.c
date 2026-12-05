@@ -11604,8 +11604,8 @@ fail:
  * Split, select, rank, and span
  * ------------------------------------------------------------------- */
 
-uint64_t
-sm_split(sm_t *map, uint64_t idx, sm_t *other)
+static uint64_t
+__sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 {
 	size_t i;
 	size_t count;
@@ -11808,7 +11808,7 @@ sm_split(sm_t *map, uint64_t idx, sm_t *other)
 			__sm_set_chunk_count(map,
 			    __sm_get_chunk_count(map) + (sep.count - 1));
 
-			return (sm_split(map, idx, other));
+			return (__sm_split_body(map, idx, other));
 		}
 
 		/*
@@ -11866,8 +11866,14 @@ sm_split(sm_t *map, uint64_t idx, sm_t *other)
 		for (j = idx; j - src_start < SM_CHUNK_MAX_CAPACITY;
 		     j++) {
 			if (sm_contains(map, j, NULL)) {
-				__sm_map_set(other, j, false, NULL);
-				__sm_map_unset(map, j, false);
+				/* Either can run out of room; sm_split()
+				 * restores both maps when this returns. */
+				if (__sm_map_set(other, j, false, NULL) ==
+				        SM_IDX_MAX ||
+				    __sm_map_unset(map, j, false) == SM_IDX_MAX) {
+					errno = ENOSPC;
+					return (SM_IDX_MAX);
+				}
 			}
 		}
 		/* The middle chunk had no member at or above idx: drop the
@@ -12001,6 +12007,72 @@ sm_split(sm_t *map, uint64_t idx, sm_t *other)
 	__sm_try_demote(map);
 	__sm_try_demote(other);
 	return (idx);
+}
+
+/*
+ * sm_split either completes or leaves both maps as they were.  The body
+ * mutates `map` (an RLE separation, then the sparse split of the middle
+ * chunk) before its later steps check whether `other` has room for the
+ * chunks they move, so a short buffer on either side used to stop it
+ * part-way: members ended up in both maps, or in neither, while both
+ * still passed sm_validate.  Snapshot the used bytes of both maps first
+ * and restore them when the body reports ENOSPC.  The copy is O(map
+ * size), the same order as the split itself.
+ */
+uint64_t
+sm_split(sm_t *map, uint64_t idx, sm_t *other)
+{
+	uint8_t *save_map;
+	uint8_t *save_other;
+	size_t used_map;
+	size_t used_other;
+	uint64_t rc;
+	int err;
+
+	if (map == NULL || other == NULL) {
+		errno = EINVAL;
+		return (SM_IDX_MAX);
+	}
+	used_map = map->m_data_used;
+	used_other = other->m_data_used;
+	save_map = __sm_alloc(used_map + 1);
+	save_other = __sm_alloc(used_other + 1);
+	if (save_map == NULL || save_other == NULL) {
+		__sm_free(save_map);
+		__sm_free(save_other);
+		errno = ENOMEM;
+		return (SM_IDX_MAX);
+	}
+	memcpy(save_map, map->m_data, used_map);
+	memcpy(save_other, other->m_data, used_other);
+
+	errno = 0;
+	rc = __sm_split_body(map, idx, other);
+	err = errno;
+	if (rc == SM_IDX_MAX && err == ENOSPC) {
+		/* Neither buffer moved: the body never reallocates them. */
+		memcpy(map->m_data, save_map, used_map);
+		map->m_data_used = used_map;
+		memcpy(other->m_data, save_other, used_other);
+		other->m_data_used = used_other;
+		__sm_card_invalidate(map);
+		__sm_card_invalidate(other);
+	} else if (rc != SM_IDX_MAX && err == ENOSPC) {
+		/* A step inside reported ENOSPC yet the body went on and
+		 * returned success; its result cannot be trusted.  Undo and
+		 * fail as documented. */
+		memcpy(map->m_data, save_map, used_map);
+		map->m_data_used = used_map;
+		memcpy(other->m_data, save_other, used_other);
+		other->m_data_used = used_other;
+		__sm_card_invalidate(map);
+		__sm_card_invalidate(other);
+		rc = SM_IDX_MAX;
+	}
+	__sm_free(save_map);
+	__sm_free(save_other);
+	errno = err;
+	return (rc);
 }
 
 uint64_t
