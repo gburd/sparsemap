@@ -9,6 +9,8 @@
 //!                       byte orders, plus hostile streams; Debug and
 //!                       ReleaseSafe.
 //!   zig build examples  build and run ../examples/*.zig.
+//!   zig build c-bugs    tests pinning known C library bugs; they fail
+//!                       until the C library is fixed.
 //!   zig build diff      the differential soak, e.g.
 //!                       `zig build diff -- --seed 7 --seconds 600`.
 
@@ -38,6 +40,15 @@ pub fn build(b: *std.Build) void {
         });
         wire_step.dependOn(&b.addRunArtifact(wire).step);
     }
+
+    // Bugs in the C library itself; red until C fixes them, so not part
+    // of `test`.
+    const c_bugs = b.addTest(.{
+        .name = "c-bugs",
+        .root_module = harnessModule(b, target, .Debug, "src/c_bugs_test.zig"),
+    });
+    b.step("c-bugs", "Tests that pin known C library bugs (fail until C is fixed)")
+        .dependOn(&b.addRunArtifact(c_bugs).step);
 
     for (examples) |name| {
         const exe = b.addExecutable(.{
