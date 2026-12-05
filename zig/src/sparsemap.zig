@@ -361,6 +361,125 @@ const Counter = struct {
     }
 };
 
+/// Errors of `SparseMap.deserialize`.
+pub const DecodeError = error{
+    /// Shorter than the 16-byte header plus the 8-byte body header.
+    TooShort,
+    /// The magic does not read as "sm10" in the byte order the flags claim.
+    BadMagic,
+    /// The version byte is not 2.
+    UnsupportedVersion,
+    /// The body is malformed: truncated, trailing bytes, chunks out of
+    /// order, overlapping or unaligned, a run longer than its capacity, a
+    /// chunk past the end of the universe, or bit maxInt(u64) set.
+    Corrupt,
+    OutOfMemory,
+};
+
+/// Wire format v2 constants and word-level reading and writing.
+const wire = struct {
+    const header_len = 16;
+    /// "sm10" as a u32.
+    const magic: u64 = 0x3031_6d73;
+    const version: u8 = 2;
+    const flag_le: u8 = 0x01;
+    const small_flag: u64 = 1 << 63;
+    const small_max_words = 16;
+    const rle_mask: u64 = 0xC000_0000_0000_0000;
+    const rle_field: u64 = 0x7FFF_FFFF;
+    /// The C 5.9 writer splits runs into RLE chunks of at most this many
+    /// bits: the largest multiple of 2048 below 2^31.
+    const rle_split: u64 = 0x7FFF_F800;
+
+    const Writer = struct {
+        buf: []u8,
+        pos: usize = 0,
+
+        fn word(w: *Writer, x: u64) void {
+            std.mem.writeInt(u64, w.buf[w.pos..][0..8], x, .little);
+            w.pos += 8;
+        }
+    };
+
+    const Reader = struct {
+        body: []const u8,
+        endian: std.builtin.Endian,
+        pos: usize = 0,
+
+        fn word(r: *Reader) ?u64 {
+            if (r.body.len - r.pos < 8) return null;
+            const x = std.mem.readInt(u64, r.body[r.pos..][0..8], r.endian);
+            r.pos += 8;
+            return x;
+        }
+    };
+};
+
+/// Decode a small-set body: `head` holds the word count in its low 32 bits
+/// (bits 32..62 are ignored, as in C), then that many bitmap words from
+/// bit 0 with a non-zero last word.
+fn decodeSmall(b: *Builder, r: *wire.Reader, head: u64) DecodeError!void {
+    const n = head & 0xFFFF_FFFF;
+    if (n > wire.small_max_words) return error.Corrupt;
+    if (r.body.len - r.pos != n * 8) return error.Corrupt;
+    var words: [wire.small_max_words]u64 = undefined;
+    for (words[0..@intCast(n)]) |*w| w.* = r.word().?;
+    if (n > 0 and words[@intCast(n - 1)] == 0) return error.Corrupt;
+    var win: Window = @splat(0);
+    @memcpy(win[0..@intCast(n)], words[0..@intCast(n)]);
+    try b.pushWindow(0, &win);
+}
+
+/// Decode `count` chunks with the C sm_validate rules.
+fn decodeChunks(b: *Builder, r: *wire.Reader, count: u64) DecodeError!void {
+    // Exclusive end of the previous chunk's span; null before the first
+    // chunk, and top = true once a span reached 2^64.
+    var prev_end: ?u64 = null;
+    var top = false;
+    var left = count;
+    while (left > 0) : (left -= 1) {
+        const start = r.word() orelse return error.Corrupt;
+        const desc = r.word() orelse return error.Corrupt;
+        const is_rle = desc & wire.rle_mask == run_tag;
+        var mixed: [window_words]u64 = undefined;
+        const nmixed: usize = if (is_rle) 0 else @intCast(mixedCount(desc));
+        for (mixed[0..nmixed]) |*m| m.* = r.word() orelse return error.Corrupt;
+        // An empty chunk is dropped before validation, as C does.
+        const len = desc & wire.rle_field;
+        if (is_rle and len == 0) continue;
+        if (!is_rle and desc & hi_bits == 0) continue;
+
+        if (start % window_bits != 0) return error.Corrupt;
+        var cap: u64 = undefined;
+        if (is_rle) {
+            cap = (desc >> 31) & wire.rle_field;
+            if (len > cap) return error.Corrupt;
+        } else {
+            const none: u64 = @popCount(desc & lo_bits & ~(desc >> 1));
+            cap = window_bits - 64 * none;
+            const highest: u64 = (63 - @clz(desc & hi_bits)) / 2;
+            if ((highest + 1) * 64 > cap) return error.Corrupt;
+        }
+        // [start, start + cap) must end at or before 2^64.
+        const end = start +% cap;
+        const reaches_top = end == 0;
+        if (!reaches_top and end < start) return error.Corrupt;
+        if (prev_end) |p| if (top or start < p) return error.Corrupt;
+        prev_end = end;
+        top = reaches_top;
+
+        if (is_rle) {
+            if (reaches_top and len == cap) return error.Corrupt;
+            try b.pushRun(start, len);
+        } else {
+            var w: Window = undefined;
+            expandDesc(desc & ~(lo_bits & ~(desc >> 1)), mixed[0..nmixed], &w);
+            if (start == top_window and w[31] >> 63 != 0) return error.Corrupt;
+            try b.pushWindow(start, &w);
+        }
+    }
+}
+
 /// A compressed set of u64 values in [0, 2^64 - 1).
 ///
 /// Not thread-safe: concurrent reads of an unmodified map are safe, any
@@ -970,6 +1089,96 @@ pub const SparseMap = struct {
         var it = self.iterator();
         for (out) |*o| o.* = it.next().?;
         return out;
+    }
+
+    /// The exact number of bytes `serialize` writes.  O(entries).
+    pub fn serializedSize(self: *const SparseMap) usize {
+        var n: usize = wire.header_len + 8;
+        const descs = self.entries.items(.desc);
+        const auxs = self.entries.items(.aux);
+        for (descs, auxs) |d, a| {
+            if (d == run_tag) {
+                n += 16 * @as(usize, @intCast(a / wire.rle_split + @intFromBool(a % wire.rle_split != 0)));
+            } else n += 16 + 8 * @as(usize, @intCast(mixedCount(d)));
+        }
+        return n;
+    }
+
+    /// Write the wire format v2 stream (the C library's sm_serialize
+    /// layout) into `out`, little-endian on every host, and return the
+    /// number of bytes written.  Asserts out.len >= serializedSize().
+    /// Runs longer than 0x7FFFF800 bits are split into several RLE chunks,
+    /// as the C 5.9 writer does.  Does not allocate.
+    pub fn serializeInto(self: *const SparseMap, out: []u8) usize {
+        assert(out.len >= self.serializedSize());
+        var w: wire.Writer = .{ .buf = out };
+        w.word(wire.magic | @as(u64, wire.version) << 32 | @as(u64, wire.flag_le) << 40);
+        w.word(self.total);
+        const count_at = w.pos;
+        w.word(0);
+        var count: u64 = 0;
+        for (0..self.entries.len) |i| {
+            const e = self.entryAt(i);
+            if (!e.isRun()) {
+                w.word(e.start);
+                w.word(e.desc);
+                for (self.mixedWords(e)) |m| w.word(m);
+                count += 1;
+                continue;
+            }
+            var start = e.start;
+            var left = e.aux;
+            while (left > 0) {
+                const len = @min(left, wire.rle_split);
+                const cap = std.mem.alignForward(u64, len, window_bits);
+                w.word(start);
+                w.word(run_tag | cap << 31 | len);
+                count += 1;
+                left -= len;
+                // Wraps to 0 only after the last chunk of a run reaching
+                // 2^64, when the loop ends.
+                start +%= len;
+            }
+        }
+        std.mem.writeInt(u64, out[count_at..][0..8], count, .little);
+        return w.pos;
+    }
+
+    /// The wire format v2 stream in a new slice allocated from `gpa`; the
+    /// caller frees it.  See `serializeInto`.
+    pub fn serialize(self: *const SparseMap, gpa: Allocator) Error![]u8 {
+        const out = try gpa.alloc(u8, self.serializedSize());
+        _ = self.serializeInto(out);
+        return out;
+    }
+
+    /// Decode a wire format v2 stream written by this port, the C library
+    /// (sm_serialize) on a host of either byte order, or the Rust crate.
+    /// The cardinality hint is not trusted.  Arbitrary bytes are safe: any
+    /// stream the C reader rejects is an error here, and a stream that
+    /// decodes always yields a valid map.  Empty chunks are dropped before
+    /// any other check, as in C.  The caller owns the result.
+    /// O(bytes).
+    pub fn deserialize(gpa: Allocator, bytes: []const u8) DecodeError!SparseMap {
+        if (bytes.len < wire.header_len + 8) return error.TooShort;
+        const little = bytes[5] & wire.flag_le != 0;
+        const endian: std.builtin.Endian = if (little) .little else .big;
+        if (std.mem.readInt(u32, bytes[0..4], endian) != @as(u32, @truncate(wire.magic))) return error.BadMagic;
+        if (bytes[4] != wire.version) return error.UnsupportedVersion;
+        const body = bytes[wire.header_len..];
+        if (body.len % 8 != 0) return error.Corrupt;
+        var r: wire.Reader = .{ .body = body, .endian = endian };
+        const head = r.word() orelse return error.Corrupt;
+        var b: Builder = .{ .gpa = gpa };
+        defer b.deinit();
+        if (head & wire.small_flag != 0) {
+            try decodeSmall(&b, &r, head);
+        } else {
+            try decodeChunks(&b, &r, head);
+        }
+        if (r.pos != body.len) return error.Corrupt;
+        try b.finish();
+        return fromBuilder(gpa, &b);
     }
 
     /// Move a builder's output into a new map owned by `gpa`.  The

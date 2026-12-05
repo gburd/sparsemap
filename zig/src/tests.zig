@@ -559,3 +559,291 @@ test "select0 on the empty map and around the top of the universe" {
     try testing.expectEqual(@as(?u64, max_u64 - 1), m.prevMember(max_u64));
     try testing.expectEqual(@as(?u64, null), m.nextMember(max_u64));
 }
+
+// ---- Serialization: round trips, hostile buffers, the other byte order.
+
+const window = sm.window_bits;
+const rle_tag: u64 = 0x4000_0000_0000_0000;
+
+fn header(list: *std.ArrayList(u8), count: u64) !void {
+    try list.appendSlice(testing.allocator, &.{ 0x73, 0x6d, 0x31, 0x30, 2, 1, 0, 0 });
+    try putWord(list, 0);
+    try putWord(list, count);
+}
+
+fn putWord(list: *std.ArrayList(u8), w: u64) !void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, w, .little);
+    try list.appendSlice(testing.allocator, &b);
+}
+
+fn chunk(list: *std.ArrayList(u8), start: u64, desc: u64) !void {
+    try putWord(list, start);
+    try putWord(list, desc);
+}
+
+fn rleDesc(cap: u64, len: u64) u64 {
+    return rle_tag | (cap & 0x7FFF_FFFF) << 31 | (len & 0x7FFF_FFFF);
+}
+
+const sparse_all_ones: u64 = max_u64;
+
+fn decode(bytes: []const u8) sm.DecodeError!SparseMap {
+    return SparseMap.deserialize(testing.allocator, bytes);
+}
+
+/// Decode `bytes`; it must be rejected with `want`.
+fn expectReject(bytes: []const u8, want: sm.DecodeError) !void {
+    try testing.expectError(want, decode(bytes));
+}
+
+/// Rewrite a little-endian stream as a big-endian writer emits it.
+fn toBigEndian(le: []const u8) ![]u8 {
+    const be = try testing.allocator.dupe(u8, le);
+    std.mem.reverse(u8, be[0..4]);
+    be[5] &= ~@as(u8, 1);
+    var i: usize = 8;
+    while (i + 8 <= be.len) : (i += 8) std.mem.reverse(u8, be[i..][0..8]);
+    return be;
+}
+
+fn roundTrip(m: *const SparseMap) !void {
+    const bytes = try m.serialize(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(m.serializedSize(), bytes.len);
+    var back = try decode(bytes);
+    defer back.deinit();
+    try testing.expect(back.validate());
+    try testing.expect(back.equals(m));
+    const be = try toBigEndian(bytes);
+    defer testing.allocator.free(be);
+    var back_be = try decode(be);
+    defer back_be.deinit();
+    try testing.expect(back_be.equals(m));
+}
+
+test "serialize round trips random maps in both byte orders" {
+    var prng = std.Random.DefaultPrng.init(0x5e71a1);
+    const r = prng.random();
+    for (0..60) |_| {
+        var m = SparseMap.init(testing.allocator);
+        defer m.deinit();
+        var o: Oracle = .{};
+        defer o.deinit();
+        try randomMap(&m, &o, r, r.uintLessThan(usize, 60));
+        try roundTrip(&m);
+    }
+}
+
+test "serialize splits long runs at 0x7FFFF800 bits like C 5.9" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    try m.addRange(0, 1 << 43);
+    const bytes = try m.serialize(testing.allocator);
+    defer testing.allocator.free(bytes);
+    // 4097 RLE chunks: 4096 of 0x7FFFF800 bits and one of 2^43 - 4096 * that.
+    try testing.expectEqual(@as(usize, 16 + 8 + 4097 * 16), bytes.len);
+    try testing.expectEqual(@as(u64, 4097), std.mem.readInt(u64, bytes[16..24], .little));
+    try testing.expectEqual(rleDesc(0x7FFF_F800, 0x7FFF_F800), std.mem.readInt(u64, bytes[32..40], .little));
+    try roundTrip(&m);
+    // A run reaching the top of the universe: [2^64 - 2^33, 2^64 - 1).
+    var top = SparseMap.init(testing.allocator);
+    defer top.deinit();
+    try top.addRange(max_u64 - (1 << 33), max_u64);
+    try roundTrip(&top);
+}
+
+test "serialize writes the documented little-endian bytes" {
+    // {42} plus [4096, 8192), as the Rust crate writes it.
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    _ = try m.add(42);
+    try m.addRange(4096, 8192);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(testing.allocator);
+    try header(&want, 2);
+    std.mem.writeInt(u64, want.items[8..16], 4097, .little);
+    try chunk(&want, 0, 0b10);
+    try putWord(&want, 1 << 42);
+    try chunk(&want, 4096, rleDesc(4096, 4096));
+    const got = try m.serialize(testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, want.items, got);
+}
+
+test "deserialize rejects hostile buffers" {
+    const top = max_u64 - (window - 1);
+    // Each case: (start, desc) of one chunk, or a pair, and the expected error.
+    const Case = struct { chunks: []const [2]u64, extra: []const u64 = &.{} };
+    const cases = [_]Case{
+        .{ .chunks = &.{.{ 0, rleDesc(window, window * 2) }} }, // length > capacity
+        .{ .chunks = &.{.{ 100, rleDesc(window, window) }} }, // unaligned start
+        .{ .chunks = &.{.{ top, rleDesc(window * 2, window * 2) }} }, // past 2^64
+        .{ .chunks = &.{ .{ 0, rleDesc(window * 2, window * 2) }, .{ window, sparse_all_ones } } }, // overlap
+        .{ .chunks = &.{ .{ window, sparse_all_ones }, .{ 0, sparse_all_ones } } }, // descending
+        .{ .chunks = &.{ .{ window, sparse_all_ones }, .{ window, sparse_all_ones } } }, // duplicate
+        .{ .chunks = &.{.{ 0, rleDesc(0, 5) }} }, // zero capacity
+        .{ .chunks = &.{.{ top, sparse_all_ones }} }, // bit maxInt(u64), sparse ones
+        .{ .chunks = &.{.{ top, 0b10 << 62 }}, .extra = &.{1 << 63} }, // bit maxInt(u64), mixed
+        .{ .chunks = &.{.{ top, rleDesc(window, window) }} }, // bit maxInt(u64), run
+        .{ .chunks = &.{.{ top - 3 * window, rleDesc(4 * window, 4 * window) }} }, // run to 2^64
+        .{ .chunks = &.{.{ 0, 0b11 << 62 | 0b01 }} }, // data slot above reduced capacity
+    };
+    for (cases) |c| {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(testing.allocator);
+        try header(&b, c.chunks.len);
+        for (c.chunks) |ch| try chunk(&b, ch[0], ch[1]);
+        for (c.extra) |w| try putWord(&b, w);
+        try expectReject(b.items, error.Corrupt);
+        const be = try toBigEndian(b.items);
+        defer testing.allocator.free(be);
+        try expectReject(be, error.Corrupt);
+    }
+}
+
+test "deserialize rejects bad headers, truncation and trailing bytes" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    _ = try m.add(5);
+    try m.addRange(5000, 9000);
+    _ = try m.add(1 << 40);
+    const good = try m.serialize(testing.allocator);
+    defer testing.allocator.free(good);
+    try expectReject(good[0..23], error.TooShort);
+    for (24..good.len) |n| try expectReject(good[0..n], error.Corrupt);
+    var buf = try testing.allocator.alloc(u8, good.len + 8);
+    defer testing.allocator.free(buf);
+    @memcpy(buf[0..good.len], good);
+    @memset(buf[good.len..], 0);
+    try expectReject(buf, error.Corrupt);
+    try expectReject(buf[0 .. good.len + 3], error.Corrupt);
+    @memcpy(buf[0..good.len], good);
+    buf[4] = 1;
+    try expectReject(buf[0..good.len], error.UnsupportedVersion);
+    buf[4] = 2;
+    buf[0] ^= 1;
+    try expectReject(buf[0..good.len], error.BadMagic);
+    buf[0] ^= 1;
+    // A big-endian body with the little-endian magic, or the flag left set.
+    const be = try toBigEndian(good);
+    defer testing.allocator.free(be);
+    var wrong = try testing.allocator.dupe(u8, be);
+    defer testing.allocator.free(wrong);
+    @memcpy(wrong[0..4], good[0..4]);
+    try expectReject(wrong, error.BadMagic);
+    @memcpy(wrong, be);
+    wrong[5] |= 1;
+    try expectReject(wrong, error.BadMagic);
+    // An unswapped chunk count reads as 2^56 + ... chunks and runs off the end.
+    @memcpy(wrong, be);
+    std.mem.reverse(u8, wrong[16..24]);
+    try expectReject(wrong, error.Corrupt);
+}
+
+test "deserialize accepts the top window short of maxInt(u64) and drops empty chunks" {
+    const top = max_u64 - (window - 1);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(testing.allocator);
+    try header(&b, 4);
+    try chunk(&b, 17, 0); // empty sparse chunk, dropped before validation
+    try chunk(&b, 0, rleDesc(window, 0)); // empty run, dropped
+    try chunk(&b, window, 0b11);
+    try chunk(&b, top, rleDesc(window, window - 1));
+    var m = try decode(b.items);
+    defer m.deinit();
+    try testing.expect(m.validate());
+    try testing.expectEqual(@as(u64, 64 + window - 1), m.cardinality());
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.maximum());
+    try testing.expectEqual(@as(?u64, window), m.minimum());
+    try roundTrip(&m);
+}
+
+test "deserialize reads the C small-set body" {
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(testing.allocator);
+    try header(&b, (1 << 63) | 2);
+    try putWord(&b, 1 | 1 << 5 | 1 << 63);
+    try putWord(&b, 1 << 6);
+    var m = try decode(b.items);
+    defer m.deinit();
+    const all = try m.toArray(testing.allocator);
+    defer testing.allocator.free(all);
+    try testing.expectEqualSlices(u64, &.{ 0, 5, 63, 70 }, all);
+    try roundTrip(&m);
+    const be = try toBigEndian(b.items);
+    defer testing.allocator.free(be);
+    var mbe = try decode(be);
+    defer mbe.deinit();
+    try testing.expect(mbe.equals(&m));
+
+    // Empty small body, then the malformed ones.
+    b.clearRetainingCapacity();
+    try header(&b, 1 << 63);
+    var e = try decode(b.items);
+    e.deinit();
+    b.clearRetainingCapacity();
+    try header(&b, (1 << 63) | 17);
+    for (0..17) |_| try putWord(&b, 1);
+    try expectReject(b.items, error.Corrupt);
+    b.clearRetainingCapacity();
+    try header(&b, (1 << 63) | 4);
+    try putWord(&b, 1);
+    try putWord(&b, 2);
+    try expectReject(b.items, error.Corrupt);
+    b.clearRetainingCapacity();
+    try header(&b, (1 << 63) | 2);
+    try putWord(&b, 1);
+    try putWord(&b, 0);
+    try expectReject(b.items, error.Corrupt);
+}
+
+test "deserialize never crashes and always yields a valid map" {
+    var prng = std.Random.DefaultPrng.init(0xf022);
+    const r = prng.random();
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    var o: Oracle = .{};
+    defer o.deinit();
+    try randomMap(&m, &o, r, 40);
+    const good = try m.serialize(testing.allocator);
+    defer testing.allocator.free(good);
+    const buf = try testing.allocator.alloc(u8, good.len);
+    defer testing.allocator.free(buf);
+    for (0..3000) |_| {
+        @memcpy(buf, good);
+        for (0..1 + r.uintLessThan(usize, 4)) |_| {
+            const at = r.uintLessThan(usize, buf.len);
+            buf[at] = switch (r.uintLessThan(u8, 3)) {
+                0 => r.int(u8),
+                1 => buf[at] ^ (@as(u8, 1) << r.int(u3)),
+                else => 0xff,
+            };
+        }
+        const n = if (r.boolean()) buf.len else r.uintLessThan(usize, buf.len + 1);
+        if (decode(buf[0..n])) |got| {
+            var g = got;
+            defer g.deinit();
+            try testing.expect(g.validate());
+            try testing.expect(!g.contains(max_u64));
+            try roundTrip(&g);
+        } else |_| {}
+    }
+}
+
+fn serializeAlloc(gpa: std.mem.Allocator) !void {
+    var m = SparseMap.init(gpa);
+    defer m.deinit();
+    try m.addRange(0, 1 << 33);
+    _ = try m.add(1 << 40);
+    _ = try m.add((1 << 40) + 3);
+    const bytes = try m.serialize(gpa);
+    defer gpa.free(bytes);
+    var back = try SparseMap.deserialize(gpa, bytes);
+    defer back.deinit();
+    if (!back.equals(&m)) return error.TestUnexpectedResult;
+}
+
+test "serialize and deserialize survive every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, serializeAlloc, .{});
+}
