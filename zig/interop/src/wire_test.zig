@@ -263,9 +263,6 @@ const hostile = [_]Hostile{
     .{ .name = "overlapping chunk spans", .head = 2, .body = &.{ 0, rleDesc(2 * w, 2 * w), w, all_ones } },
     .{ .name = "non-ascending starts", .head = 2, .body = &.{ w, all_ones, 0, all_ones } },
     .{ .name = "duplicate starts", .head = 2, .body = &.{ w, all_ones, w, all_ones } },
-    .{ .name = "zero-capacity rle", .head = 1, .body = &.{ 0, rleDesc(0, 0) } },
-    .{ .name = "empty rle chunk", .head = 1, .body = &.{ 0, rleDesc(w, 0) } },
-    .{ .name = "empty sparse chunk", .head = 1, .body = &.{ 0, 0 } },
     .{ .name = "sets 2^64-1: sparse all ones", .head = 1, .body = &.{ top_base, all_ones } },
     .{ .name = "sets 2^64-1: mixed top bit", .head = 1, .body = &.{ top_base, 0b10 << 62, 1 << 63 } },
     .{ .name = "sets 2^64-1: rle full top window", .head = 1, .body = &.{ top_base, rleDesc(w, w) } },
@@ -277,11 +274,13 @@ const hostile = [_]Hostile{
     .{ .name = "small set: 17 words", .head = (1 << 63) | 17, .body = &(.{1} ** 17) },
     .{ .name = "small set: count past the end", .head = (1 << 63) | 3, .body = &.{ 1, 2 } },
     .{ .name = "small set: trailing bytes", .head = (1 << 63) | 1, .body = &.{ 1, 2 } },
-    .{ .name = "data slot past reduced capacity", .head = 1, .body = &.{ 0, (0b01 << 0) | (0b11 << 2) } },
 };
 
 /// True when the Zig reader rejects `bytes`, or accepts it as a map that
 /// passes its own check and equals what C decodes (when C accepts).
+/// When C's own readers disagree on the stream (see BUGS.md C1: a
+/// sparse chunk with a reduced-capacity flag below a data slot), the
+/// Zig map is held to the independent reference reader instead.
 fn zigHandles(bytes: []const u8) !bool {
     var z = h.zDeserialize(gpa, bytes) catch |e| switch (e) {
         error.OutOfMemory => return e,
@@ -293,7 +292,19 @@ fn zigHandles(bytes: []const u8) !bool {
     defer c.deinit();
     var s: h.Scratch = .{};
     defer s.deinit(gpa);
-    return try h.compare(gpa, &s, &z, c) == null;
+    const d = h.compare(gpa, &s, &z, c) catch |e| switch (e) {
+        error.CRunsDisagree => return sameAsReference(&s, &z, bytes),
+        else => return e,
+    };
+    return d == null;
+}
+
+/// True when the Zig map holds exactly the members the reference reader
+/// (refwire.zig) finds in `bytes`.
+fn sameAsReference(s: *h.Scratch, z: *const SparseMap, bytes: []const u8) !bool {
+    try refwire.decodeRuns(gpa, bytes, &s.cr);
+    try h.zigRuns(gpa, z, &s.zr);
+    return std.mem.eql(u8, std.mem.sliceAsBytes(s.zr.items), std.mem.sliceAsBytes(s.cr.items));
 }
 
 test "hostile streams: C and Zig both reject" {
@@ -320,6 +331,22 @@ test "hostile streams: C and Zig both reject" {
     }
 }
 
+test "a NONE flag below a data slot (C1): Zig rejects or matches the reference reader" {
+    // C 5.9 accepts this stream but its readers disagree on it (BUGS.md
+    // C1): sm_rank puts slot 1 at bits 0..63, sm_contains at 64..127.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const descs = [_]u64{ 0b01 | (0b11 << 2), 0b01 | (0b10 << 2), 0b0101 | (0b11 << 62) };
+    for (descs) |desc| {
+        const mixed = @popCount(desc & 0xAAAA_AAAA_AAAA_AAAA & ~(desc << 1));
+        try stream(&buf, 1, if (mixed == 0) &.{ 0, desc } else &.{ 0, desc, 0x8001 });
+        for ([_]bool{ false, true }) |big| {
+            if (big) refwire.swapEndian(buf.items);
+            try testing.expect(try zigHandles(buf.items));
+        }
+    }
+}
+
 test "valid hand-built streams near the top decode identically" {
     if (comptime !Feature.deserialize.enabled()) return error.SkipZigTest;
     var buf: std.ArrayList(u8) = .empty;
@@ -330,6 +357,13 @@ test "valid hand-built streams near the top decode identically" {
         .{ .name = "top single bit", .head = 1, .body = &.{ top_base, 0b10, 1 } },
         .{ .name = "rle capacity > length", .head = 1, .body = &.{ 0, rleDesc(3 * w, 5000) } },
         .{ .name = "small set from bit 0", .head = (1 << 63) | 2, .body = &.{ 1 | (1 << 63), 1 << 6 } },
+        // C 5.9 drops empty chunks before it validates, so these decode
+        // to the empty map on both sides (the Rust port rejects the
+        // zero-capacity one; C is the reference).
+        .{ .name = "zero-capacity rle (dropped)", .head = 1, .body = &.{ 0, rleDesc(0, 0) } },
+        .{ .name = "empty rle chunk (dropped)", .head = 1, .body = &.{ 0, rleDesc(w, 0) } },
+        .{ .name = "empty sparse chunk (dropped)", .head = 1, .body = &.{ 0, 0 } },
+        .{ .name = "empty chunk between two (dropped)", .head = 3, .body = &.{ 0, 0b11, w, 0, 2 * w, 0b11 } },
     };
     for (ok) |hc| {
         try stream(&buf, hc.head, hc.body);
