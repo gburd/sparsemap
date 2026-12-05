@@ -1647,8 +1647,17 @@ pub const SparseMap = struct {
         try m.blocks.ensureTotalCapacity(gpa, blockCount(b.entries.items.len));
         for (b.entries.items) |e| m.entries.appendAssumeCapacity(e);
         m.rebuildDirectory(0);
-        m.words = b.words;
-        b.words = .empty;
+        // Drop the builder's growth slack when it is large (more than an
+        // eighth): one exact allocation and copy, failing as OutOfMemory
+        // rather than silently, so allocation-failure tests stay exact.
+        const len = b.words.items.len;
+        if (b.words.capacity - len > len / 8) {
+            m.words = try .initCapacity(gpa, len);
+            m.words.appendSliceAssumeCapacity(b.words.items);
+        } else {
+            m.words = b.words;
+            b.words = .empty;
+        }
         m.total = b.card;
         return m;
     }
