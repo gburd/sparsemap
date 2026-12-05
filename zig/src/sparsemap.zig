@@ -1689,8 +1689,8 @@ pub const SparseMap = struct {
     fn fromBuilder(gpa: Allocator, b: *Builder) Error!SparseMap {
         var m = SparseMap.init(gpa);
         errdefer m.deinit();
-        try m.entries.ensureTotalCapacity(gpa, b.entries.items.len);
-        try m.blocks.ensureTotalCapacity(gpa, blockCount(b.entries.items.len));
+        try m.entries.setCapacity(gpa, b.entries.items.len);
+        try m.blocks.ensureTotalCapacityPrecise(gpa, blockCount(b.entries.items.len));
         for (b.entries.items) |e| m.entries.appendAssumeCapacity(e);
         m.rebuildDirectory(0);
         // Drop the builder's growth slack when it is large (more than an
