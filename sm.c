@@ -5857,6 +5857,53 @@ typedef struct {
 	size_t next_run;
 } __sm_run_iter_t;
 
+/*
+ * Append the runs of set bits of one 64-bit word to the run list, where
+ * bit b of the word is absolute index base + b.  A run that begins at
+ * bit 0 extends the open run when that run ends exactly at base, so runs
+ * stay maximal across words.  Each run of ones costs two count-trailing-
+ * zeros steps, not one step per bit.
+ *
+ * NB: run_lo/run_hi must have room for 32 more runs (a word holds at most
+ * 32 maximal runs).
+ */
+static void
+__sm_run_append_word(uint64_t *run_lo, uint64_t *run_hi, size_t *nruns,
+    bool *open, uint64_t *cur_lo, uint64_t *cur_hi, uint64_t base,
+    uint64_t word)
+{
+	unsigned int b = 0;
+
+	while (word != 0) {
+		const unsigned int lo = (unsigned int)SM_CTZ64(word);
+		unsigned int len;
+		uint64_t rest;
+
+		word >>= lo;
+		b += lo;
+		/* word now begins with a run of ones; its length is the
+		 * trailing-zero count of the complement (64 when all set). */
+		rest = ~word;
+		len = rest == 0 ? 64 - b : (unsigned int)SM_CTZ64(rest);
+		if (*open && *cur_hi == base + b) {
+			*cur_hi = base + b + len;
+		} else {
+			if (*open) {
+				run_lo[*nruns] = *cur_lo;
+				run_hi[(*nruns)++] = *cur_hi;
+			}
+			*cur_lo = base + b;
+			*cur_hi = base + b + len;
+			*open = true;
+		}
+		if (b + len >= 64) {
+			break;
+		}
+		word >>= len;
+		b += len;
+	}
+}
+
 static void
 __sm_run_iter_init(__sm_run_iter_t *it, const sm_t *map)
 {
@@ -5883,27 +5930,8 @@ __sm_run_iter_init(__sm_run_iter_t *it, const sm_t *map)
 		open = false;
 		cur_lo = 0; cur_hi = 0;
 		for (i = 0; i < n; i++) {
-			int b;
-			const uint64_t base = (uint64_t)i * 64;
-			uint64_t word = w[i];
-			for (b = 0; b < 64; b++) {
-				if ((word >> b) & 1u) {
-					const uint64_t bit = base + (uint64_t)b;
-					if (open && cur_hi == bit) {
-						cur_hi = bit + 1;
-					} else {
-						if (open) {
-							it->run_lo[it->nruns] =
-							    cur_lo;
-							it->run_hi[it->nruns++] =
-							    cur_hi;
-						}
-						cur_lo = bit;
-						cur_hi = bit + 1;
-						open = true;
-					}
-				}
-			}
+			__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns,
+			    &open, &cur_lo, &cur_hi, (uint64_t)i * 64, w[i]);
 		}
 		if (open) {
 			it->run_lo[it->nruns] = cur_lo;
@@ -5934,8 +5962,9 @@ __sm_run_decode_chunk(__sm_run_iter_t *it, __sm_idx_t start)
 	it->next_run = 0;
 
 	/* Sparse: walk the 32 flags, coalescing adjacent set bits.  ONES is
-	 * a full 64-bit run; MIXED decodes its payload word bit-by-bit
-	 * (bounded, 64 bits); ZEROS / NONE break any open run. */
+	 * a full 64-bit run; MIXED decodes its payload word's runs with
+	 * count-trailing-zeros (bounded, 32 runs); ZEROS / NONE break any
+	 * open run. */
 	desc = chunk.m_data[0];
 	pos = 1; /* payload-word cursor for MIXED slots */
 	open = false;
@@ -5956,26 +5985,9 @@ __sm_run_decode_chunk(__sm_run_iter_t *it, __sm_idx_t start)
 				open = true;
 			}
 		} else if (flags == SM_PAYLOAD_MIXED) {
-			int b;
-			__sm_bitvec_t w = chunk.m_data[pos++];
-			for (b = 0; b < SM_BITS_PER_VECTOR; b++) {
-				if ((w >> b) & 1u) {
-					const uint64_t bit = base + (uint64_t)b;
-					if (open && cur_hi == bit) {
-						cur_hi = bit + 1;
-					} else {
-						if (open) {
-							it->run_lo[it->nruns] =
-							    cur_lo;
-							it->run_hi[it->nruns++] =
-							    cur_hi;
-						}
-						cur_lo = bit;
-						cur_hi = bit + 1;
-						open = true;
-					}
-				}
-			}
+			const __sm_bitvec_t w = chunk.m_data[pos++];
+			__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns,
+			    &open, &cur_lo, &cur_hi, base, w);
 		} else {
 			/* ZEROS / NONE: a gap ends any open run. */
 			if (open) {
@@ -6024,8 +6036,9 @@ __sm_run_next(__sm_run_iter_t *it, uint64_t *lo, uint64_t *hi)
 
 /*
  * The cardinality / set-algebra / hashing helpers below walk maps
- * run-by-run (see __sm_run_iter_t) rather than bit-by-bit, so their
- * cost tracks the encoded size, not the popcount.  A run stored as a
+ * run-by-run (see __sm_run_iter_t) or window-by-window (see
+ * __sm_pair_inter_count) rather than bit-by-bit, so their cost tracks
+ * the encoded size, not the popcount.  A run stored as a
  * stretch of adjacent all-ONES sparse chunks decomposes into a single
  * run.
  */
@@ -6132,6 +6145,150 @@ __sm_run_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
 	return (false);
 }
 
+/*
+ * A forward walk over a map's chunks for the window-wise counts below.
+ * Each step exposes one sparse chunk at `lo` whose 32 words can be read
+ * with __sm_wwalk_word().  A small-set map is presented as one window at
+ * 0 holding its words.  Only __sm_pair_inter_count() uses it.
+ */
+typedef struct {
+	const uint8_t *p;      /* next chunk in the stream */
+	size_t left;           /* chunks not yet visited */
+	uint64_t lo;           /* current chunk start */
+	__sm_bitvec_t desc;    /* the current chunk's descriptor */
+	const uint8_t *words;  /* its first payload word */
+	const __sm_bitvec_unaligned_t *small; /* small-set words, or NULL */
+	size_t nsmall;
+} __sm_wwalk_t;
+
+/* Load the chunk at w->p into w, or return false at the end. */
+static bool
+__sm_wwalk_next(__sm_wwalk_t *w)
+{
+	__sm_chunk_t chunk;
+
+	if (w->left == 0) {
+		return (false);
+	}
+	w->left--;
+	w->lo = __sm_load_idx(w->p);
+	__sm_chunk_init(&chunk,
+	    (uint8_t *)(uintptr_t)(w->p + SM_SIZEOF_OVERHEAD));
+	w->desc = chunk.m_data[0];
+	w->words = w->p + SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t);
+	w->p += SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+	return (true);
+}
+
+/* Position w on the first window of map; false when it has none. */
+static bool
+__sm_wwalk_init(__sm_wwalk_t *w, const sm_t *map)
+{
+	memset(w, 0, sizeof(*w));
+	if (map == NULL || sm_is_empty(map)) {
+		return (false);
+	}
+	if (__sm_is_small(map)) {
+		w->small = __sm_small_words(map);
+		w->nsmall = __sm_small_nwords(map);
+		w->lo = 0;
+		return (true);
+	}
+	w->left = __sm_get_chunk_count(map);
+	w->p = __sm_get_chunk_data(map, 0);
+	return (__sm_wwalk_next(w));
+}
+
+/* Word v (0..31) of the current window. */
+static __sm_bitvec_t
+__sm_wwalk_word(const __sm_wwalk_t *w, size_t v)
+{
+	if (w->small != NULL) {
+		return (v < w->nsmall ? w->small[v] : 0);
+	}
+	switch (SM_CHUNK_GET_FLAGS(w->desc, v)) {
+	case SM_PAYLOAD_ONES:
+		return (~(__sm_bitvec_t)0);
+	case SM_PAYLOAD_MIXED: {
+		const __sm_bitvec_t below =
+		    __sm_desc_mixed_mask(w->desc) &
+		    ((((__sm_bitvec_t)1) << (2 * v)) - 1);
+		__sm_bitvec_t word;
+		memcpy(&word, w->words + sizeof(word) *
+		    (size_t)SM_POPCOUNT64(below), sizeof(word));
+		return (word);
+	}
+	default:
+		return (0);
+	}
+}
+
+/*
+ * The cardinality of a map that must not be written: the cached count
+ * when it is valid, otherwise a count of the chunks (sm_cardinality()
+ * would store the result into the cache through a const map).
+ */
+static uint64_t
+__sm_count_const(const sm_t *map)
+{
+	uint64_t n = 0;
+	if (map == NULL || sm_is_empty(map)) {
+		return (0);
+	}
+	if (__sm_card_is_valid(map)) {
+		return ((uint64_t)__sm_card_get(map));
+	}
+	__sm_run_pair_counts(map, NULL, &n, NULL, NULL, NULL);
+	return (n);
+}
+
+/*
+ * |a & b|, computed window by window.  Every window is a 2048-bit sparse
+ * chunk on a 2048 boundary (a small-set map is one window at 0), so two
+ * windows either share a start or do not overlap.  Windows at the same
+ * start are ANDed word by word and popcounted, visiting only the slots
+ * where both descriptors are ONES or MIXED.  Cost is O(chunks_a +
+ * chunks_b) words, independent of how many members a mixed word holds.
+ *
+ * NB: requires both maps' chunk starts to be ascending and 2048-aligned
+ * (every map sm_validate() accepts).
+ */
+static uint64_t
+__sm_pair_inter_count(const sm_t *a, const sm_t *b)
+{
+	__sm_wwalk_t wa, wb;
+	bool ha = __sm_wwalk_init(&wa, a);
+	bool hb = __sm_wwalk_init(&wb, b);
+	uint64_t inter = 0;
+
+	while (ha && hb) {
+		if (wa.lo < wb.lo) {
+			ha = __sm_wwalk_next(&wa);
+		} else if (wb.lo < wa.lo) {
+			hb = __sm_wwalk_next(&wb);
+		} else {
+			/* Bit 2v+1 is set exactly in the slots where both
+			 * descriptors are ONES or MIXED; every other slot holds
+			 * a zero word on one side.  A small-set window has no
+			 * descriptor, so all of its slots are live. */
+			__sm_bitvec_t live = wa.small != NULL ||
+			    wb.small != NULL ? SM_DESC_HI_BITS :
+			    (wa.desc & SM_DESC_HI_BITS) &
+			    (wb.desc & SM_DESC_HI_BITS);
+			while (live != 0) {
+				const size_t v = (size_t)SM_CTZ64(live) / 2;
+				live &= live - 1;
+				inter += (uint64_t)SM_POPCOUNT64(
+				    __sm_wwalk_word(&wa, v) &
+				    __sm_wwalk_word(&wb, v));
+			}
+			ha = __sm_wwalk_next(&wa);
+			hb = __sm_wwalk_next(&wb);
+		}
+	}
+	return (inter);
+}
+
 size_t
 sm_union_cardinality(const sm_t *a, const sm_t *b)
 {
@@ -6140,8 +6297,8 @@ sm_union_cardinality(const sm_t *a, const sm_t *b)
 		return (b ? sm_cardinality((sm_t *)b) : 0);
 	if (sm_is_empty(b))
 		return (sm_cardinality((sm_t *)a));
-	uni = 0;
-	__sm_run_pair_counts(a, b, NULL, NULL, NULL, &uni);
+	uni = __sm_count_const(a) + __sm_count_const(b) -
+	    __sm_pair_inter_count(a, b);
 	return ((size_t)uni);
 }
 
@@ -6151,8 +6308,7 @@ sm_intersection_cardinality(const sm_t *a, const sm_t *b)
 	uint64_t inter;
 	if (sm_is_empty(a) || sm_is_empty(b))
 		return (0);
-	inter = 0;
-	__sm_run_pair_counts(a, b, NULL, NULL, &inter, NULL);
+	inter = __sm_pair_inter_count(a, b);
 	return ((size_t)inter);
 }
 
@@ -6165,8 +6321,8 @@ sm_difference_cardinality(const sm_t *a, const sm_t *b)
 		return (0);
 	if (sm_is_empty(b))
 		return (sm_cardinality((sm_t *)a));
-	ca = 0; inter = 0;
-	__sm_run_pair_counts(a, b, &ca, NULL, &inter, NULL);
+	ca = __sm_count_const(a);
+	inter = __sm_pair_inter_count(a, b);
 	return ((size_t)(ca - inter));
 }
 
@@ -6919,8 +7075,8 @@ sm_xor_cardinality(const sm_t *a, const sm_t *b)
 		return (sm_cardinality((sm_t *)b));
 	if (sm_is_empty(b))
 		return (sm_cardinality((sm_t *)a));
-	inter = 0; uni = 0;
-	__sm_run_pair_counts(a, b, NULL, NULL, &inter, &uni);
+	inter = __sm_pair_inter_count(a, b);
+	uni = __sm_count_const(a) + __sm_count_const(b) - inter;
 	return ((size_t)(uni - inter));
 }
 
