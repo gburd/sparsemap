@@ -1101,3 +1101,69 @@ test "fromSorted and addSorted match add, and reject bad input" {
     defer e.deinit();
     try testing.expect(e.isEmpty() and e.validate());
 }
+
+// ---- Allocation failure: every allocating op, map unchanged on OOM.
+
+/// Run `f(m, args...)`; when it fails, `m` must still validate and equal
+/// its contents from before the call.  The snapshot comes from the
+/// non-failing testing allocator so it does not shift the failure index.
+fn guarded(m: *SparseMap, comptime f: anytype, args: anytype) !void {
+    var before = try m.clone(testing.allocator);
+    defer before.deinit();
+    _ = @call(.auto, f, .{m} ++ args) catch |e| {
+        if (!m.validate() or !m.equals(&before)) return error.ChangedOnFailure;
+        return e;
+    };
+}
+
+/// Like `guarded` for an op that returns a new map, which is freed.
+fn guardedNew(m: *SparseMap, comptime f: anytype, args: anytype) !void {
+    var before = try m.clone(testing.allocator);
+    defer before.deinit();
+    var out = @call(.auto, f, .{m} ++ args) catch |e| {
+        if (!m.validate() or !m.equals(&before)) return error.ChangedOnFailure;
+        return e;
+    };
+    out.deinit();
+}
+
+fn everyOpAlloc(gpa: std.mem.Allocator) !void {
+    var m = SparseMap.init(gpa);
+    defer m.deinit();
+    var x: u64 = 0;
+    while (x < 2048 + 10) : (x += 3) try guarded(&m, SparseMap.add, .{x});
+    try guarded(&m, SparseMap.addRange, .{ 100, 9000 });
+    try guarded(&m, SparseMap.add, .{1 << 40});
+    try guarded(&m, SparseMap.remove, .{4000});
+    try guarded(&m, SparseMap.flipRange, .{ 50, 3000 });
+    try guarded(&m, SparseMap.removeRange, .{ 5000, 5100 });
+    try guarded(&m, SparseMap.addRange, .{ 1 << 41, (1 << 41) + (1 << 20) + 5 });
+    try guarded(&m, SparseMap.addSorted, .{&[_]u64{ 7, 8, 20000, 1 << 50 }});
+    var o = try SparseMap.fromSorted(gpa, &.{ 1, 2, 3, 6000, 1 << 40, (1 << 40) + 64 });
+    defer o.deinit();
+    try guarded(&m, SparseMap.unionWith, .{&o});
+    try guarded(&m, SparseMap.symmetricDifferenceWith, .{&o});
+    try guarded(&m, SparseMap.differenceWith, .{&o});
+    try guarded(&o, SparseMap.intersectWith, .{&m});
+    for ([_]sm.Op{ .@"and", .@"or", .andnot, .xor }) |op| {
+        var c = try SparseMap.combine(gpa, &m, &o, op);
+        c.deinit();
+    }
+    try guardedNew(&m, SparseMap.clone, .{gpa});
+    try guardedNew(&m, SparseMap.shifted, .{ gpa, 77 });
+    try guardedNew(&m, SparseMap.shifted, .{ gpa, -3000 });
+    const all = try m.toArray(gpa);
+    gpa.free(all);
+    const bytes = try m.serialize(gpa);
+    defer gpa.free(bytes);
+    var back = try SparseMap.deserialize(gpa, bytes);
+    defer back.deinit();
+    try guardedNew(&m, SparseMap.split, .{(1 << 41) + 5});
+    try guardedNew(&m, SparseMap.split, .{max_u64});
+    try guarded(&m, SparseMap.remove, .{(1 << 41) + 9});
+    if (!m.validate() or !back.validate()) return error.TestUnexpectedResult;
+}
+
+test "every allocating op leaves the map unchanged on OutOfMemory" {
+    try testing.checkAllAllocationFailures(testing.allocator, everyOpAlloc, .{});
+}
