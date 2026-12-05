@@ -265,3 +265,37 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$PWD/.hegel/lib:${LD_LIBRARY_PATH:-}"
           meson test -C builddir-hegel hegel hegel_white --print-errorlogs
+
+  # The native Zig port in zig/: format check, the library tests (Debug,
+  # ReleaseSafe and ReleaseFast), the interop package (wire tests against
+  # the C library, the examples and a short differential soak), and the
+  # library tests on big-endian s390x under qemu-user.
+  zig:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: zig fmt --check
+        working-directory: zig
+        run: zig fmt --check .
+
+      - name: Library tests
+        working-directory: zig
+        run: zig build test --summary all
+
+      - name: Interop tests (wire, examples, soak)
+        working-directory: zig/interop
+        run: zig build test --summary all
+
+      - name: Big-endian library tests (s390x under qemu)
+        working-directory: zig
+        run: zig test src/sparsemap.zig -target s390x-linux -OReleaseFast --test-cmd qemu-s390x --test-cmd-bin
