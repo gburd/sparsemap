@@ -1565,7 +1565,20 @@ __sm_chunk_rank(__sm_chunk_rank_t *rank, const bool value,
 
 				case SM_PAYLOAD_NONE:
 				default:
-					continue;
+					/* A NONE slot holds no bits but keeps its
+					 * position, as in sm_contains, sm_select and
+					 * the encoder: skip its 64 positions. */
+					rank->rem = 0;
+					if (to >= SM_BITS_PER_VECTOR) {
+						rank->pos += SM_BITS_PER_VECTOR;
+						to -= SM_BITS_PER_VECTOR;
+						from = from >= SM_BITS_PER_VECTOR ?
+						    from - SM_BITS_PER_VECTOR : 0;
+					} else {
+						rank->pos += to + 1;
+						goto done;
+					}
+					break;
 				}
 			}
 		}
