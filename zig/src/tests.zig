@@ -847,3 +847,191 @@ fn serializeAlloc(gpa: std.mem.Allocator) !void {
 test "serialize and deserialize survive every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, serializeAlloc, .{});
 }
+
+// ---- span, shifted and split.
+
+/// The oracle's span: the first p >= start whose next `len` positions all
+/// have membership `value`.  An unset run past the last member reaches
+/// 2^64 (it may end on maxInt(u64)) but never starts on maxInt(u64).
+fn oracleSpan(o: *const Oracle, start: u64, len: u64, value: bool) ?u64 {
+    const top: u128 = 1 << 64;
+    var runs: std.ArrayList([2]u128) = .empty;
+    defer runs.deinit(testing.allocator);
+    if (value) {
+        for (o.iv.items) |v| runs.append(testing.allocator, .{ v[0], v[1] }) catch unreachable;
+    } else {
+        var lo: u128 = 0;
+        for (o.iv.items) |v| {
+            runs.append(testing.allocator, .{ lo, v[0] }) catch unreachable;
+            lo = v[1];
+        }
+        runs.append(testing.allocator, .{ lo, top }) catch unreachable;
+    }
+    for (runs.items) |g| {
+        const p = @max(g[0], start);
+        if (p >= g[1] or p > sm.max_member) continue;
+        if (g[1] - p >= len) return @intCast(p);
+    }
+    return null;
+}
+
+/// The oracle shifted by `offset`, or null when C sm_offset fails ERANGE.
+fn oracleShift(o: *const Oracle, offset: i64) !?Oracle {
+    var out: Oracle = .{};
+    errdefer out.deinit();
+    const n = o.iv.items.len;
+    if (n == 0) return out;
+    if (offset > 0 and @as(i128, o.iv.items[n - 1][1] - 1) + offset >= max_u64) return null;
+    for (o.iv.items) |v| {
+        const hi = @as(i128, v[1]) + offset;
+        if (hi <= 0) continue;
+        const lo = @max(@as(i128, v[0]) + offset, 0);
+        try out.apply(@intCast(lo), @intCast(hi), .@"or");
+    }
+    return out;
+}
+
+/// A span length: zero, tiny, a window and a bit, 2^31 + a bit, or huge.
+fn pickSpanLen(r: std.Random) u64 {
+    return switch (r.uintLessThan(u8, 8)) {
+        0 => 0,
+        1 => 1,
+        2 => 1 + r.uintLessThan(u64, 100),
+        3 => 2047 + r.uintLessThan(u64, 3),
+        4 => 1 + r.uintLessThan(u64, 3 * 2048),
+        5 => (1 << 31) + r.uintLessThan(u64, 3) - 1,
+        6 => (1 << 43) + r.uintLessThan(u64, 3) - 1,
+        else => max_u64 - r.uintLessThan(u64, 3 * 2048),
+    };
+}
+
+test "span matches the oracle" {
+    var prng = std.Random.DefaultPrng.init(0x5ba7);
+    const r = prng.random();
+    for (0..60) |_| {
+        var m = SparseMap.init(testing.allocator);
+        defer m.deinit();
+        var o: Oracle = .{};
+        defer o.deinit();
+        try randomMap(&m, &o, r, r.uintLessThan(usize, 50));
+        for (0..200) |_| {
+            const start = if (r.uintLessThan(u8, 8) == 0) max_u64 - r.uintLessThan(u64, 3) else pick(r);
+            const len = pickSpanLen(r);
+            const value = r.boolean();
+            try testing.expectEqual(oracleSpan(&o, start, len, value), m.span(start, len, value));
+        }
+    }
+}
+
+test "span at the edges of the universe" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    try testing.expectEqual(@as(?u64, 0), m.span(0, max_u64, false));
+    // [1, 2^64) holds maxInt(u64) positions, the last being maxInt(u64).
+    try testing.expectEqual(@as(?u64, 1), m.span(1, max_u64, false));
+    try testing.expectEqual(@as(?u64, null), m.span(2, max_u64, false));
+    try testing.expectEqual(@as(?u64, max_u64 - 1), m.span(max_u64 - 1, 2, false));
+    try testing.expectEqual(@as(?u64, null), m.span(max_u64, 1, false));
+    try testing.expectEqual(@as(?u64, null), m.span(0, 0, true));
+    try m.addRange(0, max_u64);
+    try testing.expectEqual(@as(?u64, 0), m.span(0, max_u64, true));
+    try testing.expectEqual(@as(?u64, null), m.span(0, 1, false));
+    try testing.expectEqual(@as(?u64, 5), m.span(5, max_u64 - 5, true));
+    try testing.expectEqual(@as(?u64, null), m.span(5, max_u64 - 4, true));
+    _ = try m.remove(1 << 40);
+    try testing.expectEqual(@as(?u64, 1 << 40), m.span(0, 1, false));
+    try testing.expectEqual(@as(?u64, (1 << 40) + 1), m.span(1 << 40, 1 << 41, true));
+}
+
+test "shifted matches the oracle and C sm_offset's range rule" {
+    var prng = std.Random.DefaultPrng.init(0x5f17);
+    const r = prng.random();
+    for (0..80) |_| {
+        var m = SparseMap.init(testing.allocator);
+        defer m.deinit();
+        var o: Oracle = .{};
+        defer o.deinit();
+        try randomMap(&m, &o, r, r.uintLessThan(usize, 40));
+        const mag: i64 = switch (r.uintLessThan(u8, 7)) {
+            0 => r.intRangeAtMost(i64, 1, 64),
+            1 => r.intRangeAtMost(i64, 1, 3 * 2048),
+            2 => 2048 * r.intRangeAtMost(i64, 1, 4),
+            3 => @intCast(r.uintLessThan(u64, 1 << 44)),
+            4 => (1 << 43) + r.intRangeAtMost(i64, -1, 1),
+            5 => std.math.maxInt(i64),
+            else => @intCast(r.uintLessThan(u64, 1 << 63)),
+        };
+        const offset = if (r.boolean()) mag else if (mag == std.math.maxInt(i64)) std.math.minInt(i64) else -mag;
+        const want = try oracleShift(&o, offset);
+        if (want) |w| {
+            var wv = w;
+            defer wv.deinit();
+            var got = try m.shifted(testing.allocator, offset);
+            defer got.deinit();
+            try checkAgainst(&got, &wv, r);
+        } else {
+            try testing.expectError(error.OutOfRange, m.shifted(testing.allocator, offset));
+        }
+        try checkAgainst(&m, &o, r);
+    }
+}
+
+test "shifted moves a run to the top and refuses one more" {
+    var m = SparseMap.init(testing.allocator);
+    defer m.deinit();
+    const base: u64 = 1 << 63;
+    try m.addRange(base, base + (1 << 43));
+    _ = try m.add(base + (1 << 43) + 7);
+    const off: i64 = @intCast(max_u64 - 1 - (base + (1 << 43) + 7));
+    var top = try m.shifted(testing.allocator, off);
+    defer top.deinit();
+    try testing.expect(top.validate());
+    try testing.expectEqual(m.cardinality(), top.cardinality());
+    try testing.expectEqual(@as(?u64, max_u64 - 1), top.maximum());
+    try testing.expectError(error.OutOfRange, m.shifted(testing.allocator, off + 1));
+    var back = try top.shifted(testing.allocator, -off);
+    defer back.deinit();
+    try testing.expect(back.equals(&m));
+    var gone = try m.shifted(testing.allocator, std.math.minInt(i64));
+    defer gone.deinit();
+    try testing.expectEqual(@as(u64, 1 + (1 << 43)), gone.cardinality());
+    var gone2 = try gone.shifted(testing.allocator, -(1 << 44));
+    defer gone2.deinit();
+    try testing.expect(gone2.isEmpty());
+    var empty = SparseMap.init(testing.allocator);
+    defer empty.deinit();
+    var e2 = try empty.shifted(testing.allocator, std.math.maxInt(i64));
+    defer e2.deinit();
+    try testing.expect(e2.isEmpty());
+}
+
+test "split matches the oracle, including the median split" {
+    var prng = std.Random.DefaultPrng.init(0x5b11);
+    const r = prng.random();
+    for (0..80) |_| {
+        var m = SparseMap.init(testing.allocator);
+        defer m.deinit();
+        var o: Oracle = .{};
+        defer o.deinit();
+        try randomMap(&m, &o, r, r.uintLessThan(usize, 40));
+        const card = o.cardinality();
+        var at = if (r.uintLessThan(u8, 4) == 0) max_u64 else pick(r);
+        if (at != max_u64 and card > 0 and r.boolean()) {
+            at = o.select1(r.uintLessThan(u64, card)).? +% (r.uintLessThan(u64, 3) -% 1);
+        }
+        var want_lo: Oracle = .{};
+        defer want_lo.deinit();
+        var want_hi: Oracle = .{};
+        defer want_hi.deinit();
+        var cut = at;
+        if (at == max_u64) cut = if (card < 2) max_u64 else o.select1(card / 2).?;
+        for (o.iv.items) |v| {
+            if (v[0] < cut) try want_lo.apply(v[0], @min(v[1], cut), .@"or");
+            if (v[1] > cut) try want_hi.apply(@max(v[0], cut), v[1], .@"or");
+        }
+        var hi = try m.split(at);
+        defer hi.deinit();
+        try checkAgainst(&m, &want_lo, r);
+        try checkAgainst(&hi, &want_hi, r);
+    }
+}
