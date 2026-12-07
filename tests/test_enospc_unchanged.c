@@ -32,6 +32,12 @@
  * result returned false with errno untouched (one member goes through
  * sm_add and did set ENOSPC), so a caller could not tell a full buffer
  * from a failed allocation.
+ *
+ * sm_remove demoted the map to small-set form after __sm_map_unset had
+ * already failed with ENOSPC.  A map holding only {156} in a sparse
+ * chunk whose words are at exact fit (as sm_offset leaves it) cannot
+ * take the extra vector the clear needs, so the call fails, and the
+ * demote then rewrote it as a small-set map.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -210,6 +216,35 @@ add_many_full(void)
 	sm_free(m);
 }
 
+/* sm_remove that needs one more vector, at exact fit. */
+static void
+remove_full(void)
+{
+	sm_t *src = sm_create(1024);
+	sm_t *m;
+	snap_t s;
+	uint64_t rc;
+	int err;
+	sm_add(src, 5156);
+	m = sm_offset(src, -5000);
+	sm_free(src);
+	m = sm_set_data_size(m, NULL, sm_get_size(m));
+	take(&s, m);
+	errno = 0;
+	rc = sm_remove(m, 156);
+	err = errno;
+	/* With room it would succeed; at exact fit it must fail cleanly. */
+	if (rc == 156) {
+		fprintf(stderr, "sm_remove(156): unexpected success at exact "
+		    "fit (the case no longer reproduces)\n");
+		failures++;
+	} else {
+		expect_unchanged("sm_remove(156) of {156} at exact fit", &s, m,
+		    rc, err);
+	}
+	sm_free(m);
+}
+
 /* sm_add past the small-set span into a small-set map {0} with 16
  * bytes of slack: the promote fits, the new chunk does not. */
 static void
@@ -238,6 +273,7 @@ main(void)
 	inplace_alloc_failure();
 	split_median_single();
 	add_many_full();
+	remove_full();
 	if (failures) {
 		fprintf(stderr, "test_enospc_unchanged: %d failures\n",
 		    failures);
