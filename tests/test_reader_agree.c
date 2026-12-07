@@ -71,37 +71,46 @@ get(const uint8_t *p)
  * The reference reader
  * ------------------------------------------------------------------ */
 
-static run_t ref_runs[MAX_RUNS];
-static uint64_t ref_cum[MAX_RUNS + 1]; /* members in runs [0, i) */
-static size_t ref_n;
-static uint64_t ref_starts[MAX_CHUNKS];
-static size_t ref_nstarts;
-static int ref_wrapped; /* a member past 2^64 - 1 */
+/* The members of one stream as ascending, maximal, inclusive runs. */
+typedef struct {
+	run_t runs[MAX_RUNS];
+	uint64_t cum[MAX_RUNS + 1]; /* members in runs [0, i) */
+	size_t n;
+	uint64_t starts[MAX_CHUNKS];
+	size_t nstarts;
+	int wrapped; /* a member past 2^64 - 1 */
+	int full;    /* more than MAX_RUNS runs */
+	int degen;   /* a MIXED word of 0 or all ones */
+} ref_t;
+
+static ref_t ref_a; /* the accepted stream */
 
 static void
-ref_add(uint64_t lo, uint64_t len)
+ref_add(ref_t *r, uint64_t lo, uint64_t len)
 {
 	if (len == 0)
 		return;
 	if (lo + (len - 1) < lo) {
-		ref_wrapped = 1;
+		r->wrapped = 1;
 		return;
 	}
-	if (ref_n > 0 && ref_runs[ref_n - 1].hi != UINT64_MAX &&
-	    ref_runs[ref_n - 1].hi + 1 == lo) {
-		ref_runs[ref_n - 1].hi = lo + (len - 1);
+	if (r->n > 0 && r->runs[r->n - 1].hi != UINT64_MAX &&
+	    r->runs[r->n - 1].hi + 1 == lo) {
+		r->runs[r->n - 1].hi = lo + (len - 1);
 		return;
 	}
-	if (ref_n < MAX_RUNS) {
-		ref_runs[ref_n].lo = lo;
-		ref_runs[ref_n].hi = lo + (len - 1);
-		ref_n++;
+	if (r->n == MAX_RUNS) {
+		r->full = 1;
+		return;
 	}
+	r->runs[r->n].lo = lo;
+	r->runs[r->n].hi = lo + (len - 1);
+	r->n++;
 }
 
 /* Every set bit of payload word w, whose bit 0 is member base. */
 static void
-ref_add_word(uint64_t base, uint64_t w)
+ref_add_word(ref_t *r, uint64_t base, uint64_t w)
 {
 	unsigned b = 0;
 
@@ -114,7 +123,7 @@ ref_add_word(uint64_t base, uint64_t w)
 		e = b;
 		while (e < 64 && ((w >> e) & 1) != 0)
 			e++;
-		ref_add(base + b, e - b);
+		ref_add(r, base + b, e - b);
 		b = e;
 	}
 }
@@ -129,20 +138,24 @@ run_cmp(const void *a, const void *b)
 }
 
 /*
- * Decode body b of n bytes into ref_runs.  Returns 1 when the bytes
- * parse as a whole stream, 0 when they do not (truncated chunk, bytes
- * left over).  Sets *overlap when two runs share a member.
+ * Decode body b of n bytes into r.  Returns 1 when the bytes parse as a
+ * whole stream, 0 when they do not (truncated chunk, bytes left over).
+ * Sets *overlap when two runs share a member.  Runs are sorted, so an
+ * accepted stream whose chunks are not ascending still has a defined
+ * member set to compare against.
  */
 static int
-ref_decode(const uint8_t *b, size_t n, int *overlap)
+ref_decode(ref_t *r, const uint8_t *b, size_t n, int *overlap)
 {
 	uint64_t w0;
 	uint64_t i;
 	size_t off;
 
-	ref_n = 0;
-	ref_nstarts = 0;
-	ref_wrapped = 0;
+	r->n = 0;
+	r->nstarts = 0;
+	r->wrapped = 0;
+	r->full = 0;
+	r->degen = 0;
 	*overlap = 0;
 	if (n < 8)
 		return (0);
@@ -152,7 +165,7 @@ ref_decode(const uint8_t *b, size_t n, int *overlap)
 		if (nwords > (n - 8) / 8 || 8 + nwords * 8 != n)
 			return (0);
 		for (i = 0; i < nwords; i++)
-			ref_add_word(i * 64, get(b + 8 + i * 8));
+			ref_add_word(r, i * 64, get(b + 8 + i * 8));
 	} else {
 		off = 8;
 		for (i = 0; i < w0; i++) {
@@ -162,22 +175,25 @@ ref_decode(const uint8_t *b, size_t n, int *overlap)
 			start = get(b + off);
 			desc = get(b + off + 8);
 			off += 16;
-			if (ref_nstarts < MAX_CHUNKS)
-				ref_starts[ref_nstarts++] = start;
+			if (r->nstarts < MAX_CHUNKS)
+				r->starts[r->nstarts++] = start;
 			if ((desc >> 62) == 1) {
-				ref_add(start, desc & UINT64_C(0x7fffffff));
+				ref_add(r, start, desc & UINT64_C(0x7fffffff));
 			} else {
 				unsigned s;
 				for (s = 0; s < 32; s++) {
 					const unsigned f =
 					    (unsigned)(desc >> (2 * s)) & 3u;
 					if (f == 3) {
-						ref_add(start + s * 64, 64);
+						ref_add(r, start + s * 64, 64);
 					} else if (f == 2) {
+						uint64_t w;
 						if (n - off < 8)
 							return (0);
-						ref_add_word(start + s * 64,
-						    get(b + off));
+						w = get(b + off);
+						if (w == 0 || w == UINT64_MAX)
+							r->degen = 1;
+						ref_add_word(r, start + s * 64, w);
 						off += 8;
 					}
 				}
@@ -186,28 +202,25 @@ ref_decode(const uint8_t *b, size_t n, int *overlap)
 		if (off != n)
 			return (0);
 	}
-	/* The library keeps chunks ascending; sort so an accepted stream
-	 * that is not still has a well-defined member set to compare. */
-	qsort(ref_runs, ref_n, sizeof(run_t), run_cmp);
-	ref_cum[0] = 0;
-	for (i = 0; i < ref_n; i++) {
-		if (i > 0 && ref_runs[i].lo <= ref_runs[i - 1].hi)
+	qsort(r->runs, r->n, sizeof(run_t), run_cmp);
+	r->cum[0] = 0;
+	for (i = 0; i < r->n; i++) {
+		if (i > 0 && r->runs[i].lo <= r->runs[i - 1].hi)
 			*overlap = 1;
-		ref_cum[i + 1] = ref_cum[i] +
-		    (ref_runs[i].hi - ref_runs[i].lo + 1);
+		r->cum[i + 1] = r->cum[i] + (r->runs[i].hi - r->runs[i].lo + 1);
 	}
 	return (1);
 }
 
 /* Index of the last run with lo <= x, or -1. */
 static long
-ref_find(uint64_t x)
+ref_find(const ref_t *r, uint64_t x)
 {
-	long lo = 0, hi = (long)ref_n - 1, ans = -1;
+	long lo = 0, hi = (long)r->n - 1, ans = -1;
 
 	while (lo <= hi) {
 		const long mid = lo + (hi - lo) / 2;
-		if (ref_runs[mid].lo <= x) {
+		if (r->runs[mid].lo <= x) {
 			ans = mid;
 			lo = mid + 1;
 		} else {
@@ -217,34 +230,160 @@ ref_find(uint64_t x)
 	return (ans);
 }
 
-static int
-ref_contains(uint64_t x)
+static uint64_t
+ref_card(const ref_t *r)
 {
-	const long j = ref_find(x);
+	return (r->cum[r->n]);
+}
 
-	return (j >= 0 && x <= ref_runs[j].hi);
+static int
+ref_contains(const ref_t *r, uint64_t x)
+{
+	const long j = ref_find(r, x);
+
+	return (j >= 0 && x <= r->runs[j].hi);
 }
 
 /* Members <= x. */
 static uint64_t
-ref_le(uint64_t x)
+ref_le(const ref_t *r, uint64_t x)
 {
-	const long j = ref_find(x);
+	const long j = ref_find(r, x);
 
 	if (j < 0)
 		return (0);
-	if (x >= ref_runs[j].hi)
-		return (ref_cum[j + 1]);
-	return (ref_cum[j] + (x - ref_runs[j].lo + 1));
+	if (x >= r->runs[j].hi)
+		return (r->cum[j + 1]);
+	return (r->cum[j] + (x - r->runs[j].lo + 1));
 }
 
 /* Members in the inclusive range [x, y]. */
 static uint64_t
-ref_rank(uint64_t x, uint64_t y)
+ref_rank(const ref_t *r, uint64_t x, uint64_t y)
 {
 	if (x > y)
 		return (0);
-	return (ref_le(y) - (x == 0 ? 0 : ref_le(x - 1)));
+	return (ref_le(r, y) - (x == 0 ? 0 : ref_le(r, x - 1)));
+}
+
+/* Lowest member > x, or SM_IDX_MAX. */
+static uint64_t
+ref_next(const ref_t *r, uint64_t x)
+{
+	const long j = ref_find(r, x);
+
+	if (j >= 0 && x < r->runs[j].hi)
+		return (x + 1);
+	if ((size_t)(j + 1) < r->n)
+		return (r->runs[j + 1].lo);
+	return (SM_IDX_MAX);
+}
+
+/* Highest member < x, or SM_IDX_MAX. */
+static uint64_t
+ref_prev(const ref_t *r, uint64_t x)
+{
+	long j;
+
+	if (x == 0)
+		return (SM_IDX_MAX);
+	j = ref_find(r, x - 1);
+	if (j < 0)
+		return (SM_IDX_MAX);
+	return (x - 1 <= r->runs[j].hi ? x - 1 : r->runs[j].hi);
+}
+
+/* The k'th (0-based) member, or SM_IDX_MAX. */
+static uint64_t
+ref_select1(const ref_t *r, uint64_t k)
+{
+	long lo = 0, hi = (long)r->n - 1;
+
+	if (k >= ref_card(r))
+		return (SM_IDX_MAX);
+	while (lo < hi) {
+		const long mid = lo + (hi - lo) / 2;
+		if (r->cum[mid + 1] <= k)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (r->runs[lo].lo + (k - r->cum[lo]));
+}
+
+/*
+ * The k'th (0-based) position in [0, 2^64 - 1) that is not a member, or
+ * SM_IDX_MAX.  Run j has runs[j].lo - cum[j] non-members below it, which
+ * never decreases with j; the answer lies past the last run with at most
+ * k non-members below it, so it is k plus the members up to that run.
+ */
+static uint64_t
+ref_select0(const ref_t *r, uint64_t k)
+{
+	long lo = 0, hi = (long)r->n - 1, j = -1;
+	uint64_t add, ans;
+
+	while (lo <= hi) {
+		const long mid = lo + (hi - lo) / 2;
+		if (r->runs[mid].lo - r->cum[mid] <= k) {
+			j = mid;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	add = j < 0 ? 0 : r->cum[j + 1];
+	ans = k + add;
+	if (ans < k || ans >= SM_IDX_MAX)
+		return (SM_IDX_MAX);
+	return (ans);
+}
+
+/*
+ * sm_span's answer: the lowest i >= start whose bit matches value such
+ * that bits [i, i + len - 1] all match value (len 0 and 1 need only the
+ * bit at i), or SM_IDX_MAX.  Position 2^64 - 1 is never a member, so it
+ * counts as unset inside a window but is never itself an answer.
+ */
+static uint64_t
+ref_span(const ref_t *r, uint64_t start, uint64_t len, int value)
+{
+	const uint64_t need = len == 0 ? 1 : len;
+	long j = ref_find(r, start);
+	uint64_t glo;
+
+	if (value) {
+		if (j < 0 || start > r->runs[j].hi)
+			j++;
+		for (; (size_t)j < r->n; j++) {
+			const uint64_t i =
+			    r->runs[j].lo > start ? r->runs[j].lo : start;
+			if (r->runs[j].hi - i >= need - 1)
+				return (i);
+		}
+		return (SM_IDX_MAX);
+	}
+	/* Gaps: [0, lo_0), (hi_j, lo_j+1), (hi_last, 2^64 - 1]. */
+	for (;;) {
+		uint64_t ghi, i;
+		if (j >= 0 && start <= r->runs[j].hi) {
+			if (r->runs[j].hi == UINT64_MAX)
+				return (SM_IDX_MAX);
+			start = r->runs[j].hi + 1;
+		}
+		glo = start;
+		ghi = (size_t)(j + 1) < r->n ? r->runs[j + 1].lo - 1 :
+		    UINT64_MAX;
+		i = glo;
+		if (i >= SM_IDX_MAX)
+			return (SM_IDX_MAX);
+		if (ghi - i >= need - 1)
+			return (i);
+		if ((size_t)(j + 1) >= r->n)
+			return (SM_IDX_MAX);
+		j++;
+		start = r->runs[j].lo;
+	}
 }
 
 /* ------------------------------------------------------------------
@@ -310,7 +449,7 @@ u64_cmp(const void *a, const void *b)
 
 /* Interesting indices: run edges, chunk edges, and random points. */
 static void
-make_probes(void)
+make_probes(const ref_t *r)
 {
 	size_t i, j;
 
@@ -319,8 +458,8 @@ make_probes(void)
 	probe(1);
 	probe(SM_IDX_MAX - 1);
 	probe(SM_IDX_MAX);
-	for (i = 0; i < ref_nstarts && i < 16; i++) {
-		const uint64_t s = ref_starts[i];
+	for (i = 0; i < r->nstarts && i < 16; i++) {
+		const uint64_t s = r->starts[i];
 		probe(s - 1);
 		probe(s);
 		probe(s + 63);
@@ -329,32 +468,77 @@ make_probes(void)
 		probe(s + 2048);
 		probe(s + (rng() % 2048));
 	}
-	for (i = 0; i < ref_n && nprobes + 8 < MAX_PROBES - 16; i++) {
-		j = ref_n <= 24 ? i : (size_t)(rng() % ref_n);
-		probe(ref_runs[j].lo - 1);
-		probe(ref_runs[j].lo);
-		probe(ref_runs[j].hi);
-		probe(ref_runs[j].hi + 1);
-		probe(ref_runs[j].lo +
-		    rng() % (ref_runs[j].hi - ref_runs[j].lo + 1));
-		if (i >= 24)
-			break;
+	for (i = 0; i < r->n && i < 40; i++) {
+		j = r->n <= 40 ? i : (size_t)(rng() % r->n);
+		probe(r->runs[j].lo - 1);
+		probe(r->runs[j].lo);
+		probe(r->runs[j].hi);
+		probe(r->runs[j].hi + 1);
+		probe(r->runs[j].lo +
+		    rng() % (r->runs[j].hi - r->runs[j].lo + 1));
 	}
-	while (nprobes < MAX_PROBES - 8)
+	while (nprobes < MAX_PROBES)
 		probe(rng() >> (rng() % 64));
 	qsort(probes, nprobes, sizeof(uint64_t), u64_cmp);
 }
 
-static void
-check_readers(sm_t *m)
+/* A member rank to select: inside, at the edges, or past the end. */
+static uint64_t
+pick_rank(uint64_t card)
 {
-	const uint64_t card = ref_cum[ref_n];
+	switch (rng() % 6) {
+	case 0:
+		return (0);
+	case 1:
+		return (card == 0 ? 0 : card - 1);
+	case 2:
+		return (card);
+	case 3:
+		return (rng());
+	default:
+		return (card == 0 ? rng() % 4 : rng() % card);
+	}
+}
+
+/* Point lookups: contains (plain, cursor, cached, batched), rank and
+ * rank_many, next and prev (plain and cursor). */
+static void
+check_points(sm_t *m, const ref_t *r)
+{
+	static bool many[MAX_PROBES];
+	static size_t rk[MAX_PROBES];
+	sm_cursor_t cur = SM_CURSOR_INIT;
+	sm_cursor_t ncur = SM_CURSOR_INIT;
+	sm_cursor_t pcur = SM_CURSOR_INIT;
+	sm_cursor_cached_t cache = SM_CURSOR_CACHED_INIT;
+	const uint64_t card = ref_card(r);
 	size_t i;
 
-	make_probes();
-	for (i = 0; i < nprobes; i++)
-		EXPECT("contains", probes[i], sm_contains(m, probes[i], NULL),
-		    ref_contains(probes[i]));
+	sm_contains_many(m, probes, many, nprobes);
+	sm_rank_many(m, probes, rk, nprobes);
+	for (i = 0; i < nprobes; i++) {
+		const uint64_t x = probes[i];
+		const int want = ref_contains(r, x);
+		EXPECT("contains", x, sm_contains(m, x, NULL), want);
+		EXPECT("contains cursor", x, sm_contains(m, x, &cur), want);
+		EXPECT("contains_cached", x, sm_contains_cached(m, x, &cache),
+		    want);
+		EXPECT("contains_many", x, many[i], want);
+		EXPECT("rank_many", x, rk[i], x == 0 ? 0 : ref_le(r, x - 1));
+		if (x != SM_IDX_MAX) {
+			EXPECT("next_member", x, sm_next_member(m, x, NULL),
+			    ref_next(r, x));
+			EXPECT("next_member cursor", x,
+			    sm_next_member(m, x, &ncur), ref_next(r, x));
+		}
+		EXPECT("prev_member", x, sm_prev_member(m, x, NULL),
+		    ref_prev(r, x));
+	}
+	for (i = nprobes; i-- > 0;)
+		EXPECT("prev_member cursor", probes[i],
+		    sm_prev_member(m, probes[i], &pcur), ref_prev(r, probes[i]));
+	EXPECT("next_member start", 0, sm_next_member(m, SM_IDX_MAX, NULL),
+	    ref_select1(r, 0));
 	EXPECT("cardinality", 0, sm_cardinality(m), card);
 	for (i = 0; i < 48; i++) {
 		uint64_t x = probes[rng() % nprobes];
@@ -365,12 +549,84 @@ check_readers(sm_t *m)
 			x = y;
 			y = t;
 		}
-		set = ref_rank(x, y);
+		set = ref_rank(r, x, y);
 		width = (y - x == UINT64_MAX) ? UINT64_MAX : y - x + 1;
 		EXPECT("rank1", x, sm_rank(m, x, y, true), set);
 		EXPECT("rank0", x, sm_rank(m, x, y, false), width - set);
 	}
 	EXPECT("rank1 all", 0, sm_rank(m, 0, SM_IDX_MAX - 1, true), card);
+}
+
+/* Order statistics: minimum, maximum, select (both values) and
+ * select_many. */
+static void
+check_select(sm_t *m, const ref_t *r)
+{
+	static uint64_t ks[64], out[64];
+	const uint64_t card = ref_card(r);
+	size_t i;
+
+	EXPECT("minimum", 0, sm_minimum(m), card ? r->runs[0].lo : 0);
+	EXPECT("maximum", 0, sm_maximum(m), card ? r->runs[r->n - 1].hi : 0);
+	for (i = 0; i < 64; i++)
+		ks[i] = pick_rank(card);
+	qsort(ks, 64, sizeof(uint64_t), u64_cmp);
+	sm_select_many(m, ks, out, 64);
+	for (i = 0; i < 64; i++) {
+		const uint64_t k = ks[i];
+		EXPECT("select1", k, sm_select(m, k, true), ref_select1(r, k));
+		EXPECT("select_many", k, out[i], ref_select1(r, k));
+		EXPECT("select0", k, sm_select(m, k, false), ref_select0(r, k));
+	}
+	/* select0 just past each probe's non-members, so the answers land
+	 * in every gap and at the top of the universe. */
+	for (i = 0; i < nprobes; i += 4) {
+		const uint64_t x = probes[i];
+		const uint64_t k = x == 0 ? 0 : x - ref_le(r, x - 1);
+		EXPECT("select0 gap", x, sm_select(m, k, false),
+		    ref_select0(r, k));
+	}
+}
+
+/*
+ * sm_span from probe points.  sm_span steps one matching bit at a time
+ * past every too-short run, so a check whose reference answer skips
+ * more than SPAN_STEPS matching bits is not run.
+ */
+#define SPAN_STEPS 20000
+
+static void
+check_span(sm_t *m, const ref_t *r)
+{
+	size_t i;
+
+	for (i = 0; i < 24; i++) {
+		const uint64_t x = probes[rng() % nprobes];
+		const int value = (int)(rng() % 2);
+		const uint64_t len = rng() % 3 == 0 ? rng() % 4 :
+		    1 + rng() % (rng() % 2 ? 130 : 5000);
+		const uint64_t want = ref_span(r, x, len, value);
+		const uint64_t to = want == SM_IDX_MAX ? SM_IDX_MAX - 1 : want;
+		uint64_t skipped;
+		if (x >= SM_IDX_MAX)
+			continue;
+		skipped = to < x ? 0 : ref_rank(r, x, to);
+		if (!value)
+			skipped = to < x ? 0 : (to - x + 1) - skipped;
+		if (skipped > SPAN_STEPS)
+			continue;
+		EXPECT(value ? "span1" : "span0", x,
+		    sm_span(m, x, (size_t)len, value != 0), want);
+	}
+}
+
+static void
+check_readers(sm_t *m, const ref_t *r)
+{
+	make_probes(r);
+	check_points(m, r);
+	check_select(m, r);
+	check_span(m, r);
 }
 
 /* ------------------------------------------------------------------
@@ -596,6 +852,7 @@ main(void)
 {
 	static uint8_t wire[HDR + MAX_BODY];
 	static uint64_t accepted[4], generated[4];
+	uint64_t degenerate = 0;
 	uint64_t steps = 60000;
 	const char *e;
 	sm_t *empty;
@@ -638,25 +895,33 @@ main(void)
 		cur_body = body;
 		cur_n = n;
 		m = sm_deserialize(wire, HDR + n);
+		parsed = ref_decode(&ref_a, body, n, &overlap);
+		/* The writers store a 0 or all-one word as a flag, and
+		 * sm_validate rejects the MIXED form (check (i)). */
+		if (parsed && ref_a.degen) {
+			degenerate++;
+			if (m != NULL)
+				fail("accepted a MIXED word of 0 or ~0", 0, 1, 0);
+		}
 		if (m == NULL)
 			continue;
 		accepted[cur_mode]++;
-		parsed = ref_decode(body, n, &overlap);
-		if (!parsed || overlap || ref_wrapped || ref_n == MAX_RUNS) {
+		if (!parsed || overlap || ref_a.wrapped || ref_a.full) {
 			fail("accepted a body the reference rejects", 0,
 			    (uint64_t)parsed, 1);
 			sm_free(m);
 			continue;
 		}
-		check_readers(m);
+		check_readers(m, &ref_a);
 		sm_free(m);
 	}
 	printf("test_reader_agree: generated %" PRIu64 "/%" PRIu64 "/%" PRIu64
 	       "/%" PRIu64 " accepted %" PRIu64 "/%" PRIu64 "/%" PRIu64
 	       "/%" PRIu64 " (chunks, chunks, small, flip), %" PRIu64
-	       " checks\n",
+	       " checks, %" PRIu64 " MIXED 0/~0 bodies seen\n",
 	    generated[0], generated[1], generated[2], generated[3],
-	    accepted[0], accepted[1], accepted[2], accepted[3], checks);
+	    accepted[0], accepted[1], accepted[2], accepted[3], checks,
+	    degenerate);
 	if (failures) {
 		fprintf(stderr, "test_reader_agree: %d failures\n", failures);
 		return (1);
