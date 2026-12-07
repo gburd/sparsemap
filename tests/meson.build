@@ -158,16 +158,8 @@ executable('sparsemap_soak',
   build_by_default : false,
 )
 
-# libFuzzer targets (tests/fuzz/).  Requires clang with -fsanitize=fuzzer.
-# Disabled by default; enable with
+# libFuzzer targets and their corpus replay (tests/fuzz/).  The replay
+# drivers build with any compiler and run in the suite; the libFuzzer
+# builds need clang and -Dfuzz=enabled:
 #   CC=clang meson setup builddir-fuzz -Dfuzz=enabled
-fuzz_opt = get_option('fuzz')
-if fuzz_opt.allowed()
-  if cc.get_id() != 'clang'
-    if fuzz_opt.enabled()
-      error('fuzz requires clang (-fsanitize=fuzzer is clang-only)')
-    endif
-  else
-    subdir('fuzz')
-  endif
-endif
+subdir('fuzz')
