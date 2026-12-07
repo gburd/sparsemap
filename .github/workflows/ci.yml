@@ -201,7 +201,7 @@ jobs:
         run: ninja -C builddir-fuzz
       - name: Smoke fuzz (60s)
         run: |
-          builddir-fuzz/tests/fuzz_deserialize tests/fuzz-corpus \
+          builddir-fuzz/tests/fuzz/fuzz_deserialize tests/fuzz-corpus \
               -max_total_time=60 -print_final_stats=1
 
   # Property-based tests against the official Hegel C library

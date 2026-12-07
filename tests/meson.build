@@ -158,9 +158,9 @@ executable('sparsemap_soak',
   build_by_default : false,
 )
 
-# libFuzzer harness for the deserialization path.  Requires clang
-# with -fsanitize=fuzzer support.  Disabled by default; enable with
-#   meson setup builddir-fuzz -Dfuzz=enabled
+# libFuzzer targets (tests/fuzz/).  Requires clang with -fsanitize=fuzzer.
+# Disabled by default; enable with
+#   CC=clang meson setup builddir-fuzz -Dfuzz=enabled
 fuzz_opt = get_option('fuzz')
 if fuzz_opt.allowed()
   if cc.get_id() != 'clang'
@@ -168,21 +168,6 @@ if fuzz_opt.allowed()
       error('fuzz requires clang (-fsanitize=fuzzer is clang-only)')
     endif
   else
-    fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-g', '-O1']
-    executable('fuzz_deserialize',
-      'fuzz_deserialize.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
-    # Mutating harness: reaches the write paths fuzz_deserialize cannot.
-    executable('fuzz_mutate',
-      'fuzz_mutate.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
+    subdir('fuzz')
   endif
 endif

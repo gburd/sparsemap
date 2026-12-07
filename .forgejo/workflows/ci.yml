@@ -232,7 +232,7 @@ jobs:
       - name: Smoke fuzz (60s)
         run: |
           mkdir -p tests/fuzz-corpus  # corpus is committed; ensure dir exists
-          builddir-fuzz/tests/fuzz_deserialize tests/fuzz-corpus \
+          builddir-fuzz/tests/fuzz/fuzz_deserialize tests/fuzz-corpus \
               -max_total_time=60 -print_final_stats=1
 
   # Property-based tests against the official Hegel C library
