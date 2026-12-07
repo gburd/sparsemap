@@ -13,6 +13,10 @@
 //!                       until the C library is fixed.
 //!   zig build diff      the differential soak, e.g.
 //!                       `zig build diff -- --seed 7 --seconds 600`.
+//!   zig build wire-corpus
+//!                       install the Zig writer/reader of the
+//!                       cross-language wire corpus check
+//!                       (scripts/wire_corpus.sh); Zig only, no C.
 
 const std = @import("std");
 
@@ -81,6 +85,18 @@ pub fn build(b: *std.Build) void {
     diff.has_side_effects = true;
     const diff_step = b.step("diff", "Differential soak: zig build diff -- --seed N --seconds S");
     diff_step.dependOn(&diff.step);
+
+    const corpus_exe = b.addExecutable(.{
+        .name = "wire-corpus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wire_corpus.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sparsemap", .module = libModule(b, target, optimize) }},
+        }),
+    });
+    b.step("wire-corpus", "Install the Zig tool of scripts/wire_corpus.sh")
+        .dependOn(&b.addInstallArtifact(corpus_exe, .{}).step);
 }
 
 /// The sparsemap module from the library package, built for `mode`.
