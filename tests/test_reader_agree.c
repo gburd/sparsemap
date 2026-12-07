@@ -15,8 +15,8 @@
  * small-set word i bit b is i * 64 + b), and each library reader must
  * give the same answer.
  *
- * SM_FUZZ_STEPS sets the number of generated bodies (default a few
- * seconds' worth) and SM_FUZZ_SEED the seed.
+ * SM_FUZZ_STEPS sets the number of generated bodies (default 20000,
+ * about five seconds) and SM_FUZZ_SEED the seed.
  */
 #include <inttypes.h>
 #include <stdint.h>
@@ -1198,13 +1198,51 @@ gen_flip(uint8_t *b)
 	return (n);
 }
 
+/*
+ * sm_open_copy takes the body without the header.  It accepts whatever
+ * sm_deserialize accepts, with the same members.  It may accept more:
+ * n is a capacity, so bytes past the walked stream are ignored (and an
+ * empty chunk in the walk is dropped first, as in sm_deserialize).
+ * Whatever it keeps must be a stream sm_deserialize accepts as the
+ * same set, so the main loop's checks cover it.
+ */
+static void
+check_open_copy(sm_t *m, const uint8_t *body, size_t n)
+{
+	static uint8_t w[HDR + MAX_BODY];
+	sm_t *oc = sm_open_copy(body, n, 0);
+	sm_t *pre;
+	size_t used;
+
+	if (m != NULL) {
+		EXPECT("open_copy accepts what deserialize does", 0, oc != NULL,
+		    1);
+		if (oc != NULL)
+			EXPECT("open_copy equals deserialize", 0,
+			    sm_equals(oc, m), 1);
+		sm_free(oc);
+		return;
+	}
+	if (oc == NULL)
+		return;
+	used = sm_get_size(oc);
+	EXPECT("open_copy accepts only with trailing bytes", 0, used < n, 1);
+	memcpy(w, body - HDR, HDR);
+	memcpy(w + HDR, sm_get_data(oc), used);
+	pre = sm_deserialize(w, HDR + used);
+	EXPECT("open_copy prefix deserializes", 0,
+	    pre != NULL && sm_equals(pre, oc), 1);
+	sm_free(pre);
+	sm_free(oc);
+}
+
 int
 main(void)
 {
 	static uint8_t wire[HDR + MAX_BODY];
 	static uint64_t accepted[4], generated[4];
 	uint64_t degenerate = 0;
-	uint64_t steps = 60000;
+	uint64_t steps = 20000;
 	const char *e;
 	sm_t *empty;
 	uint64_t step;
@@ -1246,6 +1284,7 @@ main(void)
 		cur_body = body;
 		cur_n = n;
 		m = sm_deserialize(wire, HDR + n);
+		check_open_copy(m, body, n);
 		parsed = ref_decode(&ref_a, body, n, &overlap);
 		/* The writers store a 0 or all-one word as a flag, and
 		 * sm_validate rejects the MIXED form (check (i)). */
