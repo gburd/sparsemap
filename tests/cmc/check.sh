@@ -89,15 +89,16 @@ run rle top=1 "$inv_rle"
 # families cannot reach one: with ZEROS outside a window below slot 24
 # every nonempty chunk is one the readers agree on (a data slot past the
 # capacity needs highest + 1 + NONE count > 32); with NONE outside a
-# window from slot 16 up no chunk is valid (24 or more NONE flags leave
-# at most 8 slots of capacity, and the data sits above them).
+# window from slot 8 up no chunk is valid, because sm_validate rejects a
+# NONE slot below a data slot, and every data slot in the window then
+# sits above the NONE fill below it.
 for base in 0 8 16 24; do
 	for rest in 0 1 2 3; do
 		[ "$mode" = quick ] && [ "$base" -ne 0 ] && [ "$base" -ne 24 ] &&
 		    continue
 		wit=SomeValid,SomeDisagree
 		[ "$rest" -eq 0 ] && [ "$base" -lt 24 ] && wit=SomeValid
-		[ "$rest" -eq 3 ] && [ "$base" -ge 16 ] && wit=SomeDisagree
+		[ "$rest" -eq 3 ] && [ "$base" -ge 8 ] && wit=SomeDisagree
 		run chunk "slots=8,vals=4,ops=0,base=$base,rest=$rest" \
 		    "$inv_chunk,$wit"
 	done
