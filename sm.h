@@ -754,7 +754,8 @@ void sm_init(sm_t *map, uint8_t *data, size_t size);
  * Bytes that do not form a valid map leave \a map the empty map (the
  * buffer's header is zeroed).  Shapes older releases wrote are rewritten
  * in place to the current form without changing a member: a MIXED word
- * of all zeros or all ones becomes a flag.
+ * of all zeros or all ones becomes a flag, and a NONE slot below a data
+ * slot becomes ZEROS.
  *
  * @param[in,out] map   Pointer to an uninitialized sm_t.
  * @param[in]     data  Buffer containing serialized bitmap data.
@@ -2047,6 +2048,7 @@ bool sm_flip_range(sm_t *map, uint64_t lo, uint64_t hi);
  *   - bit SM_IDX_MAX is not set (it is not a member)
  *   - every stored MIXED payload word has both a set and an unset bit
  *     (the writers store all-zero and all-one words as flags)
+ *   - no NONE slot sits below a data slot of a chunk
  *
  * This is the form every writer produces.  sm_open(), sm_open_copy()
  * and sm_deserialize() rewrite the older shapes it rejects before they
