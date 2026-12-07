@@ -5,6 +5,65 @@ Notable changes per release.  The Rust port keeps its own log in
 across the C library, the Rust crate and the Python binding, so a
 release exists even where one of them is functionally unchanged.
 
+## 5.10.0 (no-rle variant)
+
+Matches the mainline 5.10.0 C fixes, re-implemented on the sparse-only
+code; still zero run-length-encoding code.  No wire-format version
+change; `sm_t`, `sm_cursor_t` and every function signature are
+unchanged, and the writer's output is byte-identical to 5.9.0.
+
+### Fixed: data loss and wrong answers
+
+- `sm_union_inplace`, `sm_intersection_inplace`, `sm_difference_inplace`
+  and `sm_xor_inplace` treated an allocation failure as an empty result:
+  `dst` was cleared and returned as a success.  They now return NULL and
+  leave `dst` unchanged.
+- `sm_split` with a buffer too small for the result could return success
+  with errno ENOSPC and members in both maps, or return ENOSPC after
+  copying members into `other`.  It is now all-or-nothing, on every
+  failure.
+- **A stream written by the RLE build could load as a valid map with the
+  wrong members.**  This build read the RLE build's run marker (a
+  descriptor whose top two bits are 01) as sparse slot flags: the
+  mainline stream for `sm_add_range(m, 0, 497)` loaded as [128, 256).
+  Of 20,000 random mainline maps, 1,313 loaded with the wrong
+  cardinality.  `sm_validate` now rejects that descriptor, so such a
+  stream is refused instead.  No writer of this build emits it.
+- `sm_rank`, `sm_rank_many` and `sm_scan` misplaced every bit after a
+  NONE (reduced-capacity) slot by 64 positions.
+- `sm_get_size` on a freshly wrapped, never-cleared buffer read its
+  leftover bytes as chunks (`sm_statistics` crashed on it).
+- `sm_rank_many` and `sm_select_many` returned no answers in a
+  `SPARSEMAP_DIAGNOSTIC` build.
+
+### Fixed: a failed call now leaves the map unchanged
+
+- `sm_add` (and `sm_assign`, `sm_add_grow`) could return ENOSPC after
+  writing a small-set header into an empty map.
+- `sm_remove` (and `sm_pop_first`, `sm_pop_last`) could return ENOSPC
+  after demoting the map to small-set form.
+- `sm_add_many` returned false with errno 0, not ENOSPC, when the result
+  did not fit.
+
+### Changed
+
+- `sm_validate` rejects a MIXED payload word of 0 or all ones and a NONE
+  slot below a data slot.  `sm_open`, `sm_open_copy` and
+  `sm_deserialize` rewrite both shapes, which releases through 5.2.0
+  wrote, without changing a member.
+- sm.h: `sm_intersection_inplace` and `sm_difference_inplace` can grow
+  and relocate `dst` and can fail; always assign their result.
+- `sm_union_cardinality`, `sm_intersection_cardinality`,
+  `sm_difference_cardinality` and `sm_xor_cardinality` count window by
+  window with popcount (two 10^6-member maps at density 1%: 109 ms to
+  3.7 ms per pair, measured on a shared development host).
+
+### Tests
+
+`test_enospc_fuzz`, `test_enospc_unchanged`, `test_reader_agree`,
+`test_rank_none`, `test_split_enospc`, `test_run_decompose` and
+`test_batch_diag`, each failing on 5.9.0.
+
 ## 5.9.0 (no-rle variant)
 
 Matches the mainline 5.9.0, re-implemented on the sparse-only code;
