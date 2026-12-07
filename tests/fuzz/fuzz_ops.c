@@ -629,11 +629,19 @@ mut_once(sm_t *m, int kind, uint64_t a, uint64_t b)
 	}
 }
 
-/* Double *mp's buffer; the map must survive. */
+/*
+ * Give *mp room after an ENOSPC: twice its used size plus 4 KiB, or
+ * double its capacity when it already has that much.  Sizing from the
+ * used bytes keeps a map that is not the full one (sm_split's source
+ * when the destination is short) from doubling on every retry.
+ */
 static void
 grow(sm_t **mp)
 {
-	sm_t *g = sm_set_data_size(*mp, NULL, 2 * sm_get_capacity(*mp) + 64);
+	const size_t used = sm_get_size(*mp);
+	const size_t cap = sm_get_capacity(*mp);
+	const size_t want = 2 * used + 4096 > cap ? 2 * used + 4096 : 2 * cap;
+	sm_t *g = sm_set_data_size(*mp, NULL, want);
 
 	CHECK(g != NULL, "sm_set_data_size failed to grow");
 	*mp = g;
@@ -845,7 +853,8 @@ do_split(state_t *s, rd_t *r)
 			sm_free(snap);
 			sm_free(other);
 			CHECK(tries < 40, "split still ENOSPC");
-			grow(&s->m[0]);
+			if (sm_get_capacity(s->m[0]) < 2 * sm_get_size(s->m[0]) + 4096)
+				grow(&s->m[0]);
 			cap = 2 * cap + 64;
 			continue;
 		}
