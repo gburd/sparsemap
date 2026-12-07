@@ -620,6 +620,188 @@ check_span(sm_t *m, const ref_t *r)
 	}
 }
 
+/* Walks that visit every member: sm_scan (from 0 and with a skip),
+ * sm_to_array, and next/prev chains.  Run only on small sets. */
+#define WALK_MAX 70000
+
+static uint64_t walk_buf[WALK_MAX];
+static size_t walk_n;
+static int walk_over;
+
+static void
+scan_cb(uint64_t vec[], size_t n, void *aux)
+{
+	size_t i;
+
+	(void)aux;
+	for (i = 0; i < n; i++) {
+		if (walk_n == WALK_MAX) {
+			walk_over = 1;
+			return;
+		}
+		walk_buf[walk_n++] = vec[i];
+	}
+}
+
+/* walk_buf[0, walk_n) must be the members from rank `from` on. */
+static void
+expect_walk(const char *what, const ref_t *r, uint64_t from)
+{
+	const uint64_t card = ref_card(r);
+	size_t i;
+
+	EXPECT(what, 0, walk_over ? UINT64_MAX : walk_n,
+	    card > from ? card - from : 0);
+	for (i = 0; i < walk_n && i + from < card; i++) {
+		const uint64_t want = ref_select1(r, i + from);
+		if (walk_buf[i] != want) {
+			EXPECT(what, i, walk_buf[i], want);
+			return;
+		}
+	}
+	checks++;
+}
+
+static void
+check_walks(sm_t *m, const ref_t *r)
+{
+	static uint64_t arr[WALK_MAX];
+	const uint64_t card = ref_card(r);
+	sm_cursor_t c = SM_CURSOR_INIT;
+	uint64_t x, skip;
+	size_t n, i;
+
+	if (card > WALK_MAX)
+		return;
+	walk_n = 0;
+	walk_over = 0;
+	sm_scan(m, scan_cb, 0, NULL);
+	expect_walk("scan", r, 0);
+	skip = card == 0 ? 0 : rng() % (card + 2);
+	walk_n = 0;
+	walk_over = 0;
+	sm_scan(m, scan_cb, (size_t)skip, NULL);
+	expect_walk("scan skip", r, skip);
+
+	n = 0;
+	sm_to_array(m, NULL, &n);
+	EXPECT("to_array count", 0, n, card);
+	n = WALK_MAX;
+	sm_to_array(m, arr, &n);
+	memcpy(walk_buf, arr, n * sizeof(uint64_t));
+	walk_n = n;
+	walk_over = 0;
+	expect_walk("to_array", r, 0);
+
+	walk_n = 0;
+	x = SM_IDX_MAX;
+	while ((x = sm_next_member(m, x, &c)) != SM_IDX_MAX &&
+	    walk_n < WALK_MAX)
+		walk_buf[walk_n++] = x;
+	expect_walk("next_member walk", r, 0);
+
+	walk_n = 0;
+	c = (sm_cursor_t)SM_CURSOR_INIT;
+	x = SM_IDX_MAX;
+	while ((x = sm_prev_member(m, x, &c)) != SM_IDX_MAX &&
+	    walk_n < WALK_MAX)
+		walk_buf[walk_n++] = x;
+	for (i = 0; i < walk_n / 2; i++) {
+		const uint64_t t = walk_buf[i];
+		walk_buf[i] = walk_buf[walk_n - 1 - i];
+		walk_buf[walk_n - 1 - i] = t;
+	}
+	expect_walk("prev_member walk", r, 0);
+}
+
+/* The locator over the map: contains, rank, select, next, prev. */
+static void
+check_locator(sm_t *m, const ref_t *r)
+{
+	sm_locator_t *loc = sm_locator_build(m);
+	const uint64_t card = ref_card(r);
+	size_t i;
+
+	if (loc == NULL) {
+		fail("locator_build", 0, 0, 1);
+		return;
+	}
+	for (i = 0; i < nprobes; i++) {
+		const uint64_t x = probes[i];
+		EXPECT("locator_contains", x, sm_locator_contains(loc, x),
+		    ref_contains(r, x));
+		if (x != SM_IDX_MAX)
+			EXPECT("locator_next", x, sm_locator_next_member(loc, x),
+			    ref_next(r, x));
+		EXPECT("locator_prev", x, sm_locator_prev_member(loc, x),
+		    ref_prev(r, x));
+	}
+	for (i = 0; i < 32; i++) {
+		uint64_t x = probes[rng() % nprobes];
+		uint64_t y = probes[rng() % nprobes];
+		const uint64_t k = pick_rank(card);
+		uint64_t set, width;
+		if (x > y) {
+			const uint64_t t = x;
+			x = y;
+			y = t;
+		}
+		set = ref_rank(r, x, y);
+		width = (y - x == UINT64_MAX) ? UINT64_MAX : y - x + 1;
+		EXPECT("locator_rank1", x, sm_locator_rank(loc, x, y, true), set);
+		EXPECT("locator_rank0", x, sm_locator_rank(loc, x, y, false),
+		    width - set);
+		EXPECT("locator_select1", k, sm_locator_select(loc, k, true),
+		    ref_select1(r, k));
+		EXPECT("locator_select0", k, sm_locator_select(loc, k, false),
+		    ref_select0(r, k));
+	}
+	sm_locator_free(loc);
+}
+
+/* sm_freeze and the frozen readers.  Freezing is O(members). */
+static void
+check_frozen(sm_t *m, const ref_t *r)
+{
+	const uint64_t card = ref_card(r);
+	sm_frozen_t *f;
+	size_t i;
+
+	if (card > WALK_MAX)
+		return;
+	f = sm_freeze(m);
+	if (f == NULL) {
+		fail("freeze", 0, 0, 1);
+		return;
+	}
+	EXPECT("frozen_cardinality", 0, sm_frozen_cardinality(f), card);
+	for (i = 0; i < nprobes; i++) {
+		const uint64_t x = probes[i];
+		EXPECT("frozen_contains", x, sm_frozen_contains(f, x),
+		    ref_contains(r, x));
+		if (x != SM_IDX_MAX)
+			EXPECT("frozen_next", x, sm_frozen_next_member(f, x),
+			    ref_next(r, x));
+		EXPECT("frozen_prev", x, sm_frozen_prev_member(f, x),
+		    ref_prev(r, x));
+	}
+	for (i = 0; i < 32; i++) {
+		uint64_t x = probes[rng() % nprobes];
+		uint64_t y = probes[rng() % nprobes];
+		const uint64_t k = pick_rank(card);
+		if (x > y) {
+			const uint64_t t = x;
+			x = y;
+			y = t;
+		}
+		EXPECT("frozen_rank", x, sm_frozen_rank(f, x, y),
+		    ref_rank(r, x, y));
+		EXPECT("frozen_select", k, sm_frozen_select(f, k),
+		    ref_select1(r, k));
+	}
+	sm_frozen_free(f);
+}
+
 static void
 check_readers(sm_t *m, const ref_t *r)
 {
@@ -627,6 +809,9 @@ check_readers(sm_t *m, const ref_t *r)
 	check_points(m, r);
 	check_select(m, r);
 	check_span(m, r);
+	check_walks(m, r);
+	check_locator(m, r);
+	check_frozen(m, r);
 }
 
 /* ------------------------------------------------------------------
