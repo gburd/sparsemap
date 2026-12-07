@@ -135,6 +135,47 @@ iv_copy(iv_t *dst, const iv_t *src)
 		iv_push(dst, src->lo[i], src->hi[i]);
 }
 
+/* v := v \ [lo, hi). */
+static void
+iv_del(iv_t *v, uint64_t lo, uint64_t hi)
+{
+	iv_t out = { 0 };
+	size_t i;
+	if (lo >= hi)
+		return;
+	for (i = 0; i < v->n; i++) {
+		const uint64_t a = v->lo[i], b = v->hi[i];
+		iv_push(&out, a, b < lo ? b : lo);
+		iv_push(&out, a > hi ? a : hi, b);
+	}
+	iv_swap(v, &out);
+}
+
+/* v := v XOR [lo, hi). */
+static void
+iv_flip(iv_t *v, uint64_t lo, uint64_t hi)
+{
+	iv_t inside = { 0 };
+	uint64_t gap = lo;
+	size_t i;
+	if (lo >= hi)
+		return;
+	/* The complement of v within [lo, hi). */
+	for (i = 0; i < v->n; i++) {
+		const uint64_t a = v->lo[i] > lo ? v->lo[i] : lo;
+		const uint64_t b = v->hi[i] < hi ? v->hi[i] : hi;
+		if (a >= b)
+			continue;
+		iv_push(&inside, gap, a);
+		gap = b;
+	}
+	iv_push(&inside, gap, hi);
+	iv_del(v, lo, hi);
+	for (i = 0; i < inside.n; i++)
+		iv_add(v, inside.lo[i], inside.hi[i]);
+	iv_free(&inside);
+}
+
 /*
  * True when the map holds exactly the oracle's members: it validates,
  * its cardinality, minimum and maximum agree, every interval is fully
@@ -170,8 +211,27 @@ matches(sm_t *m, const iv_t *o)
 	return (true);
 }
 
+/* The operations under test, for the outcome counts. */
+enum {
+	OP_ADD,
+	OP_REMOVE,
+	OP_ASSIGN,
+	OP_ADD_RANGE,
+	OP_REMOVE_RANGE,
+	OP_FLIP_RANGE,
+	NOPS
+};
+
+static const char *const op_names[NOPS] = { "sm_add", "sm_remove",
+	"sm_assign", "sm_add_range", "sm_remove_range", "sm_flip_range" };
+
+/* Per op: calls that succeeded, and calls that failed as allowed. */
+static uint64_t n_ok[NOPS];
+static uint64_t n_failed[NOPS];
+
 /* One fuzz step's state. */
 typedef struct {
+	int op;          /* OP_* */
 	uint64_t seed;   /* run seed */
 	uint64_t step;   /* step number */
 	sm_t *m;         /* the map under test */
@@ -222,6 +282,8 @@ judge_ok(const step_t *st, const iv_t *after)
 {
 	if (!matches(st->m, after))
 		violation(st, "succeeded but the map differs from the oracle");
+	else
+		n_ok[st->op]++;
 }
 
 /*
@@ -247,6 +309,8 @@ judge_failed(const step_t *st, bool failed, int err, int want)
 	}
 	if (!matches(st->m, &st->o))
 		violation(st, "failed and the map differs from the oracle");
+	else
+		n_failed[st->op]++;
 }
 
 /*
@@ -384,18 +448,7 @@ build(rng_t *r, iv_t *o)
 		default:
 			if (!sm_remove_range(m, base, base + len))
 				fatal("sm_remove_range failed while building");
-			{
-				iv_t out = { 0 };
-				size_t i2;
-				for (i2 = 0; i2 < o->n; i2++) {
-					const uint64_t a = o->lo[i2];
-					const uint64_t b = o->hi[i2];
-					iv_push(&out, a, b < base ? b : base);
-					iv_push(&out, a > base + len ? a :
-					    base + len, b);
-				}
-				iv_swap(o, &out);
-			}
+			iv_del(o, base, base + len);
 			break;
 		}
 	}
@@ -430,27 +483,107 @@ tighten(rng_t *r, step_t *st)
 	sm_open(st->m, st->buf, size);
 }
 
+/* The oracle after an op: kind 0 adds, 1 deletes, 2 flips [lo, hi). */
 static void
-op_add(rng_t *r, step_t *st)
+judge_ok_range(const step_t *st, int kind, uint64_t lo, uint64_t hi)
+{
+	iv_t after;
+	iv_copy(&after, &st->o);
+	if (kind == 0)
+		iv_add(&after, lo, hi);
+	else if (kind == 1)
+		iv_del(&after, lo, hi);
+	else
+		iv_flip(&after, lo, hi);
+	judge_ok(st, &after);
+	iv_free(&after);
+}
+
+/*
+ * sm_add, sm_remove and sm_assign: idx on success, SM_IDX_MAX with
+ * ENOSPC on a full buffer, SM_IDX_MAX with EINVAL for idx SM_IDX_MAX.
+ */
+static void
+op_point(rng_t *r, step_t *st)
 {
 	const uint64_t idx = pick_idx(r, &st->o);
+	const int which = (int)(rnd(r) % 3);
+	const bool value = which == 0 || (which == 2 && rnd(r) % 2 == 0);
 	uint64_t rc;
 	int err;
-	snprintf(st->what, sizeof(st->what), "sm_add(%" PRIu64 ")", idx);
+	st->op = which == 2 ? OP_ASSIGN : value ? OP_ADD : OP_REMOVE;
+	if (which == 2)
+		snprintf(st->what, sizeof(st->what), "sm_assign(%" PRIu64
+		    ", %d)", idx, value);
+	else
+		snprintf(st->what, sizeof(st->what), "%s(%" PRIu64 ")",
+		    value ? "sm_add" : "sm_remove", idx);
 	errno = 0;
-	rc = sm_add(st->m, idx);
+	if (which == 2)
+		rc = sm_assign(st->m, idx, value);
+	else
+		rc = value ? sm_add(st->m, idx) : sm_remove(st->m, idx);
 	err = errno;
-	if (idx == SM_IDX_MAX) {
+	if (idx == SM_IDX_MAX)
 		judge_failed(st, rc == SM_IDX_MAX, err, EINVAL);
-	} else if (rc == idx) {
-		iv_t after;
-		iv_copy(&after, &st->o);
-		iv_add(&after, idx, idx + 1);
-		judge_ok(st, &after);
-		iv_free(&after);
-	} else {
+	else if (rc == idx)
+		judge_ok_range(st, value ? 0 : 1, idx, idx + 1);
+	else
 		judge_failed(st, rc == SM_IDX_MAX, err, ENOSPC);
+}
+
+/*
+ * sm_add_range, sm_remove_range and sm_flip_range: true on success
+ * (and for an empty range), false with ENOSPC when the result does not
+ * fit.  The library may also fail its scratch allocation (no errno
+ * promised); with the libc allocator that does not happen here.
+ */
+static void
+op_range(rng_t *r, step_t *st)
+{
+	static const char *const names[] = { "sm_add_range",
+		"sm_remove_range", "sm_flip_range" };
+	const int kind = (int)(rnd(r) % 3);
+	uint64_t lo = pick_idx(r, &st->o);
+	uint64_t hi;
+	bool ok;
+	int err;
+	st->op = OP_ADD_RANGE + kind;
+	if (lo == SM_IDX_MAX)
+		lo--;
+	switch (rnd(r) % 4) {
+	case 0:
+		hi = lo + 1 + rnd(r) % 64;
+		break;
+	case 1:
+		hi = lo + 1 + rnd(r) % 8192;
+		break;
+	case 2:
+		hi = pick_idx(r, &st->o);
+		break;
+	default:
+		hi = lo + rnd(r) % (UINT64_C(1) << 22);
+		break;
 	}
+	/* An RLE chunk holds at most 2^31 - 2048 bits, so a range of width
+	 * W costs W / 2^31 output chunks; keep W below 2^36. */
+	if (hi < lo || hi - lo > (UINT64_C(1) << 36))
+		hi = UINT64_MAX - lo > (UINT64_C(1) << 36) ?
+		    lo + rnd(r) % (UINT64_C(1) << 36) : UINT64_MAX;
+	snprintf(st->what, sizeof(st->what), "%s(%" PRIu64 ", %" PRIu64 ")",
+	    names[kind], lo, hi);
+	errno = 0;
+	if (kind == 0)
+		ok = sm_add_range(st->m, lo, hi);
+	else if (kind == 1)
+		ok = sm_remove_range(st->m, lo, hi);
+	else
+		ok = sm_flip_range(st->m, lo, hi);
+	err = errno;
+	if (ok)
+		judge_ok_range(st, kind, lo, hi);
+	else
+		judge_failed(st, true, err, ENOSPC);
 }
 
 /* One step: shape, tighten, snapshot, one op, judge. */
@@ -476,7 +609,14 @@ run_step(uint64_t seed, uint64_t step)
 		fatal("out of memory");
 	memcpy(st.snap, st.m->m_data, st.snap_used);
 
-	op_add(&r, &st);
+	switch (rnd(&r) % 2) {
+	case 0:
+		op_point(&r, &st);
+		break;
+	default:
+		op_range(&r, &st);
+		break;
+	}
 
 	free(st.snap);
 	iv_free(&st.o);
@@ -506,6 +646,9 @@ main(void)
 		for (step = 0; step < steps; step++)
 			run_step(seed, step);
 	}
+	for (step = 0; step < NOPS; step++)
+		printf("  %-16s ok %10" PRIu64 "  failed %10" PRIu64 "\n",
+		    op_names[step], n_ok[step], n_failed[step]);
 	if (failures) {
 		fprintf(stderr, "test_enospc_fuzz: %d failures\n", failures);
 		return (1);
