@@ -11681,7 +11681,14 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 			break;
 		}
 		__sm_chunk_init(&chunk, src + SM_SIZEOF_OVERHEAD);
-		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk)) {
+		/* An RLE chunk whose run ends at or below idx holds only
+		 * members below idx, even when its capacity reaches past
+		 * idx: it stays in `map` whole, like a chunk entirely to the
+		 * left.  Separating it at idx would leave an empty chunk in
+		 * one map or the other. */
+		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk) &&
+		    !(__sm_chunk_is_rle(&chunk) &&
+		        idx - start >= __sm_chunk_rle_get_length(&chunk))) {
 			in_middle = true;
 			break;
 		}
