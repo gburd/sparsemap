@@ -5401,7 +5401,9 @@ sm_remove(sm_t *map, const uint64_t idx)
 	}
 	{
 		const uint64_t rc = __sm_map_unset(map, idx, true);
-		__sm_try_demote(map);
+		if (rc != SM_IDX_MAX) {
+			__sm_try_demote(map);
+		}
 		return (rc);
 	}
 }
