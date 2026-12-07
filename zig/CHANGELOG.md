@@ -3,7 +3,7 @@
 Changes to the Zig port in `zig/`.  The port is versioned in lockstep
 with the C library (see the repository's CHANGELOG.md for the C side).
 
-## Unreleased
+## 5.10.0 (2026-12-07)
 
 First release of the native Zig port.
 
