@@ -1218,6 +1218,37 @@ inv_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
 	return (ck_valid_iff_agree(&cm, &s, &q, why));
 }
 
+/* Witnesses: the search reaches a chunk sm_validate accepts, and one it
+ * rejects for its shape (a data slot past the capacity), so
+ * ValidIffAgree is not vacuous on either side. */
+static bool
+wit_valid(const CmcWorld *w, CmcWhy *why)
+{
+	const CkCfg *c = cmc_cfg(w);
+	const CkState *st = cmc_node(w, 0);
+	CkMap cm;
+	CkRef r;
+
+	(void)why;
+	ck_ref(st->m, &r);
+	ck_map(&cm, ck_start(c), st->m, 1 + r.nmixed);
+	return (r.highest >= 0 && sm_validate(&cm.map));
+}
+
+static bool
+wit_bad_shape(const CmcWorld *w, CmcWhy *why)
+{
+	const CkCfg *c = cmc_cfg(w);
+	const CkState *st = cmc_node(w, 0);
+	CkMap cm;
+	CkRef r;
+
+	(void)why;
+	ck_ref(st->m, &r);
+	ck_map(&cm, ck_start(c), st->m, 1 + r.nmixed);
+	return (!ck_shape_ok(&r) && !sm_validate(&cm.map));
+}
+
 /* SET(b) leaves exactly the old members plus b, with no NONE slot left;
  * UNSET(b) removes b when it lies inside the capacity and is otherwise a
  * no-op, and changes no other slot's flag. */
@@ -1227,32 +1258,37 @@ act_set_unset(const CmcWorld *pre, CmcAction a, const CmcWorld *post,
 {
 	const unsigned kind = CMC_ACT_KIND(a);
 	const size_t b = CMC_ACT_D(a);
+	const uint64_t bit = UINT64_C(1) << (b % 64);
 	const CkState *s0 = cmc_node(pre, 0);
 	const CkState *s1 = cmc_node(post, 0);
-	CkRef r0;
-	CkRef r1;
+	unsigned f0[32];
+	unsigned f1[32];
+	uint64_t w0[32];
+	uint64_t w1[32];
+	size_t nnone0 = 0;
 	size_t p;
 
 	if (kind == CK_ASSIGN)
 		return (true);
-	ck_ref(s0->m, &r0);
-	ck_ref(s1->m, &r1);
-	for (p = 0; p < 2048; p++) {
-		bool want = ck_bit(&r0, p);
-
-		if (p == b && kind == CK_SET)
-			want = true;
-		if (p == b && kind == CK_UNSET && b < r0.cap)
-			want = false;
-		if (ck_bit(&r1, p) != want)
-			CK_FAIL("%s(%zu): bit %zu is %d", kind == CK_SET ?
-			    "SET" : "UNSET", b, p, ck_bit(&r1, p));
-	}
-	if (kind == CK_SET && r1.nnone != 0)
-		CK_FAIL("SET(%zu) left %zu NONE slots", b, r1.nnone);
-	for (p = 0; kind == CK_UNSET && p < 32; p++)
-		if (p != b / 64 && r1.flags[p] != r0.flags[p])
+	ck_expand(s0->m, f0, w0);
+	ck_expand(s1->m, f1, w1);
+	for (p = 0; p < 32; p++)
+		nnone0 += f0[p] == SM_PAYLOAD_NONE;
+	if (kind == CK_SET)
+		w0[b / 64] |= bit;
+	else if (b < 2048 - 64 * nnone0)
+		w0[b / 64] &= ~bit;
+	for (p = 0; p < 32; p++) {
+		if (w1[p] != w0[p])
+			CK_FAIL("%s(%zu): slot %zu holds %016llx, reference "
+			    "%016llx", kind == CK_SET ? "SET" : "UNSET", b, p,
+			    (unsigned long long)w1[p],
+			    (unsigned long long)w0[p]);
+		if (kind == CK_SET && f1[p] == SM_PAYLOAD_NONE)
+			CK_FAIL("SET(%zu) left slot %zu NONE", b, p);
+		if (kind == CK_UNSET && p != b / 64 && f1[p] != f0[p])
 			CK_FAIL("UNSET(%zu) changed slot %zu's flag", b, p);
+	}
 	return (true);
 }
 
@@ -1316,6 +1352,8 @@ static const CmcProp ck_props[] = {
 	CMC_INVARIANT(ExpandEncode, inv_expand_encode),
 	CMC_INVARIANT(ValidIffAgree, inv_valid_iff_agree),
 	CMC_ACTION_PROPERTY(SetUnset, act_set_unset),
+	CMC_WITNESS_PROP(SomeValid, wit_valid),
+	CMC_WITNESS_PROP(SomeBadShape, wit_bad_shape),
 };
 
 static const CmcModel ck_model = {
@@ -1607,6 +1645,22 @@ inv_rle_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
 	return (ck_valid_iff_agree(&cm, &s, &q, why));
 }
 
+/* Witness: some RLE chunk is valid and some is rejected (length 0 or
+ * past the capacity). */
+static bool
+wit_rle_valid(const CmcWorld *w, CmcWhy *why)
+{
+	(void)why;
+	return (cr_valid_shape(cmc_node(w, 0)));
+}
+
+static bool
+wit_rle_invalid(const CmcWorld *w, CmcWhy *why)
+{
+	(void)why;
+	return (!cr_valid_shape(cmc_node(w, 0)));
+}
+
 static void
 cr_describe(const void *cfg, int node, const void *sv, FILE *f)
 {
@@ -1649,6 +1703,8 @@ static const CmcProp cr_props[] = {
 	CMC_INVARIANT(RleHelpers, inv_rle_helpers),
 	CMC_INVARIANT(RleQueries, inv_rle_queries),
 	CMC_INVARIANT(ValidIffAgree, inv_rle_valid_iff_agree),
+	CMC_WITNESS_PROP(SomeValid, wit_rle_valid),
+	CMC_WITNESS_PROP(SomeInvalid, wit_rle_invalid),
 };
 
 static const CmcModel cr_model = {
