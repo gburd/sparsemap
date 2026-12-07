@@ -87,6 +87,16 @@ test_desc_popcount = executable('test_desc_popcount',
   c_args : test_defines + ['-Wno-unused-function'],
 )
 test('test_desc_popcount', test_desc_popcount, timeout : 300)
+
+# The batched queries in a SPARSEMAP_DIAGNOSTIC build: like
+# test_desc_popcount, this compiles its own copy of ../sm.c (with the
+# diagnostic checks on), so every build of the suite covers that code.
+test_batch_diag = executable('test_batch_diag',
+  'test_batch_diag.c',
+  include_directories : inc,
+  c_args : test_defines + ['-Wno-unused-function'],
+)
+test('test_batch_diag', test_batch_diag, timeout : 60)
 if host_machine.cpu_family() == 'x86_64' and cc.has_argument('-mbmi2')
   test_desc_popcount_bmi2 = executable('test_desc_popcount_bmi2',
     'test_desc_popcount.c',
