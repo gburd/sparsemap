@@ -64,6 +64,11 @@ MUTANTS = [
     ("is-set-rle", "__sm_chunk_is_set",
      "if (idx < __sm_chunk_rle_get_length(chunk)) {",
      "if (idx <= __sm_chunk_rle_get_length(chunk)) {"),
+    # skip >= 64 -> skip > 64 here is an equivalent mutant (skip == 64
+    # then skips the slot through the next branch, with an extra
+    # zero-length callback), so the planted bug drops a member instead.
+    ("scan-ones-skip", "__sm_chunk_scan",
+     "for (bb = skip;", "for (bb = skip + 1;"),
     ("popcount-payload", "__sm_chunk_popcount",
      "count += (size_t)SM_POPCOUNT64(chunk->m_data[1 + i]);",
      "count += (size_t)SM_POPCOUNT64(chunk->m_data[1 + i] >> 1);"),

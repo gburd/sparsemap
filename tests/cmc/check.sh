@@ -17,7 +17,8 @@ states=0
 
 # The invariants and the action property of each model; the witnesses
 # are added only where the bound can reach them (see the calls).
-inv_chunk=Canonical,Helpers,Contains,Rank,Select,WordSelect,ExpandEncode
+inv_chunk=Canonical,Helpers,Contains,Rank,Select,Scan,WordSelect
+inv_chunk=$inv_chunk,ExpandEncode
 inv_chunk=$inv_chunk,ValidIffAgree,SetUnset
 inv_rle=RleHelpers,RleQueries,ValidIffAgree,SomeValid,SomeInvalid
 
@@ -89,6 +90,19 @@ for base in 0 15 29; do
 		wit=SomeValid,SomeBadShape
 		[ "$rest" -eq 0 ] && [ "$base" -lt 29 ] && wit=SomeValid
 		run chunk "slots=3,vals=8,ops=2,base=$base,rest=$rest" \
+		    "$inv_chunk,$wit"
+	done
+done
+
+# MIXED payloads of 0 and ~0, which no writer produces: sm_validate
+# must reject them unless every reader agrees (degen=1 adds the two
+# words to ASSIGN), over 3-slot windows at the bottom and the top.
+for base in 0 29; do
+	for rest in 0 1 3; do
+		[ "$mode" = quick ] && [ "$rest" -ne 0 ] && continue
+		wit=SomeValid,SomeBadShape
+		[ "$rest" -eq 0 ] && [ "$base" -lt 29 ] && wit=SomeValid
+		run chunk "slots=3,vals=4,ops=2,degen=1,base=$base,rest=$rest" \
 		    "$inv_chunk,$wit"
 	done
 done

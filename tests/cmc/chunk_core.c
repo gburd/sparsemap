@@ -231,6 +231,29 @@ ck_sort_unique(uint64_t *a, size_t n)
 	return (k);
 }
 
+/* What a scan callback delivered: the indices in order, and whether more
+ * arrived than fit. */
+#define SCAN_MAX 4160
+
+typedef struct {
+	size_t n;
+	bool overflow;
+	uint64_t v[SCAN_MAX];
+} CkScan;
+
+static void
+ck_scan_cb(uint64_t vec[], size_t n, void *aux)
+{
+	CkScan *sc = aux;
+
+	if (n > SCAN_MAX - sc->n) {
+		sc->overflow = true;
+		return;
+	}
+	memcpy(&sc->v[sc->n], vec, n * sizeof(vec[0]));
+	sc->n += n;
+}
+
 /* ==== map-level: does every public reader agree with the set? ======== */
 
 /*
@@ -305,8 +328,33 @@ ck_agree_points(sm_t *m, const CkSet *s, const uint64_t *pt, size_t np,
 	const uint64_t card = iv_card(s);
 	const uint64_t mn = card ? s->lo[0] : 0;
 	const uint64_t mx = card ? s->hi[s->n - 1] : 0;
+	const uint64_t skips[4] = { card <= 4096 ? 0 : card,
+		card - (card < 64 ? card : 64), card - (card < 1 ? card : 1),
+		card };
+	CkScan sc;
 	size_t i;
+	size_t k;
 
+	for (k = 0; k < 4; k++) {
+		sc.n = 0;
+		sc.overflow = false;
+		sm_scan(m, ck_scan_cb, (size_t)skips[k], &sc);
+		if (sc.overflow || sc.n != card - skips[k])
+			CK_DISAGREE("sm_scan(skip %llu) delivered %zu, reference "
+			    "%llu", (unsigned long long)skips[k], sc.n,
+			    (unsigned long long)(card - skips[k]));
+		for (i = 0; i < sc.n; i++)
+			if (sc.v[i] != iv_select1(s, skips[k] + i))
+				CK_DISAGREE("sm_scan(skip %llu)[%zu] = %llu, "
+				    "reference %llu",
+				    (unsigned long long)skips[k], i,
+				    (unsigned long long)sc.v[i],
+				    (unsigned long long)iv_select1(s,
+				        skips[k] + i));
+	}
+	if (sm_is_empty(m) != (card == 0))
+		CK_DISAGREE("sm_is_empty %d, reference %d", sm_is_empty(m),
+		    card == 0);
 	if ((uint64_t)sm_cardinality(m) != card)
 		CK_DISAGREE("sm_cardinality %zu, reference %llu",
 		    sm_cardinality(m), (unsigned long long)card);
@@ -454,12 +502,13 @@ ck_agree_locator(sm_t *m, const CkSet *s, const CkQuery *q, CmcWhy *why)
 /*
  * The shared map-level property.  Fails when sm_validate accepts a map
  * some reader disagrees on, or rejects a nonempty map every reader
- * agrees on.  An empty chunk is rejected by rule (h) whatever the
- * readers say.
+ * agrees on.  Two shapes may be rejected whatever the readers say: an
+ * empty chunk (rule (h)) and, when `canonical` is false, a chunk with a
+ * MIXED payload of 0 or ~0, which no writer produces.
  */
 static bool
 ck_valid_iff_agree(CkMap *cm, const CkSet *s, const CkQuery *q,
-    CmcWhy *why)
+    bool canonical, CmcWhy *why)
 {
 	const bool valid = sm_validate(&cm->map);
 	CmcWhy dis;
@@ -474,7 +523,7 @@ ck_valid_iff_agree(CkMap *cm, const CkSet *s, const CkQuery *q,
 		cmc_why(why, "sm_validate accepts, but %s", dis.msg);
 		return (false);
 	}
-	if (!valid && agree && iv_card(s) > 0) {
+	if (!valid && agree && iv_card(s) > 0 && canonical) {
 		cmc_why(why, "sm_validate rejects a map every reader agrees on");
 		return (false);
 	}
@@ -500,6 +549,7 @@ typedef struct {
 	int vals;  /* 4: ZEROS, NONE, ONES, MIXED; 8: five MIXED payloads */
 	int ops;   /* SET/UNSET bits per slot: 0 none, 1 {0,63}, 2 {0,1,62,63} */
 	int top;   /* map-level: chunk at 2^64 - 2048 instead of 0 */
+	int degen; /* ASSIGN also writes MIXED 0 and MIXED ~0 */
 } CkCfg;
 
 typedef struct {
@@ -593,6 +643,19 @@ ck_shape_ok(const CkRef *r)
 	return (r->highest < 0 || (size_t)(r->highest + 1) * 64 <= r->cap);
 }
 
+/* Every MIXED payload has a set and an unset bit (the writers' form). */
+static bool
+ck_mixed_proper(const CkRef *r)
+{
+	int s;
+
+	for (s = 0; s < 32; s++)
+		if (r->flags[s] == SM_PAYLOAD_MIXED &&
+		    (r->words[s] == 0 || r->words[s] == ~UINT64_C(0)))
+			return (false);
+	return (true);
+}
+
 /* The members as intervals, shifted by start. */
 static void
 ck_ref_set(const CkRef *r, uint64_t start, CkSet *s)
@@ -683,6 +746,7 @@ ck_cfg_default(void *cfgv)
 	c->vals = 8;
 	c->ops = 2;
 	c->top = 0;
+	c->degen = 0;
 }
 
 static int
@@ -714,6 +778,8 @@ ck_cfg_set(void *cfgv, const char *k, const char *v)
 		return (ck_int(v, 0, 2, &c->ops));
 	if (strcmp(k, "top") == 0)
 		return (ck_int(v, 0, 1, &c->top));
+	if (strcmp(k, "degen") == 0)
+		return (ck_int(v, 0, 1, &c->degen));
 	return (-1);
 }
 
@@ -764,6 +830,8 @@ ck_actions(const void *cfgv, const void *sv, CmcAction *a, int max)
 		for (v = 0; v < c->vals && n + 2 <= max; v++)
 			if (!(s == 31 && v == 1))
 				a[n++] = CMC_ACT(CK_ASSIGN, s, v, 0, 0);
+		for (v = 8; c->degen && v < 10 && n + 2 <= max; v++)
+			a[n++] = CMC_ACT(CK_ASSIGN, s, v, 0, 0);
 		for (k = 0; k < noff && n + 2 <= max; k++) {
 			const uint32_t b = (uint32_t)(64 * s) +
 			    ck_off[c->ops - 1][k];
@@ -855,8 +923,8 @@ ck_step(const void *cfgv, int node, void *sv, const CmcEvent *ev,
 		flags[s] = v == 0 ? SM_PAYLOAD_ZEROS :
 		    v == 1 ? SM_PAYLOAD_NONE : v == 2 ? SM_PAYLOAD_ONES :
 		    SM_PAYLOAD_MIXED;
-		words[s] = v >= 3 ? ck_payload[v - 3] :
-		    v == 2 ? ~UINT64_C(0) : 0;
+		words[s] = v == 8 ? 0 : v == 9 ? ~UINT64_C(0) :
+		    v >= 3 ? ck_payload[v - 3] : v == 2 ? ~UINT64_C(0) : 0;
 		ck_build(st, flags, words);
 		return;
 	}
@@ -882,6 +950,7 @@ ck_step(const void *cfgv, int node, void *sv, const CmcEvent *ev,
 static bool
 inv_canonical(const CmcWorld *w, CmcWhy *why)
 {
+	const CkCfg *c = cmc_cfg(w);
 	const CkState *st = cmc_node(w, 0);
 	unsigned flags[32];
 	uint64_t words[32];
@@ -894,7 +963,7 @@ inv_canonical(const CmcWorld *w, CmcWhy *why)
 		if (flags[s] != SM_PAYLOAD_MIXED)
 			continue;
 		nmixed++;
-		if (words[s] == 0 || words[s] == ~UINT64_C(0))
+		if (!c->degen && (words[s] == 0 || words[s] == ~UINT64_C(0)))
 			CK_FAIL("slot %d is MIXED with payload %016llx", s,
 			    (unsigned long long)words[s]);
 	}
@@ -968,6 +1037,11 @@ inv_helpers(const CmcWorld *w, CmcWhy *why)
 	if (__sm_chunk_popcount(&chunk) != r.card)
 		CK_FAIL("__sm_chunk_popcount %zu, reference %zu",
 		    __sm_chunk_popcount(&chunk), r.card);
+	/* Emptiness and run length read the flags alone, so they hold only
+	 * for chunks in the writers' form (no MIXED 0 or ~0), the form
+	 * sm_validate admits. */
+	if (!ck_mixed_proper(&r))
+		goto rest;
 	if (__sm_chunk_is_empty(&chunk) != (r.highest < 0) ||
 	    __sm_chunk_is_empty_any(&chunk) != (r.highest < 0))
 		CK_FAIL("__sm_chunk_is_empty(_any) %d/%d, reference %d",
@@ -976,6 +1050,7 @@ inv_helpers(const CmcWorld *w, CmcWhy *why)
 	if (__sm_chunk_get_run_length(&chunk) != ck_ref_run(&r))
 		CK_FAIL("__sm_chunk_get_run_length %zu, reference %zu",
 		    __sm_chunk_get_run_length(&chunk), ck_ref_run(&r));
+rest:
 	if (__sm_chunk_window_end(&chunk, 0) != 2048 ||
 	    __sm_chunk_window_end(&chunk, UINT64_MAX - 2047) != UINT64_MAX)
 		CK_FAIL("__sm_chunk_window_end");
@@ -1097,6 +1172,51 @@ inv_select(const CmcWorld *w, CmcWhy *why)
 	return (true);
 }
 
+/* __sm_chunk_scan at every skip the select property uses: it delivers
+ * start + p for each member p from the skip-th on, and returns how many
+ * members it skipped.  The chunk is scanned at both placements. */
+static bool
+inv_scan(const CmcWorld *w, CmcWhy *why)
+{
+	const CkCfg *c = cmc_cfg(w);
+	const CkState *st = cmc_node(w, 0);
+	const uint64_t start = ck_start(c);
+	__sm_chunk_t chunk;
+	CkRef r;
+	CkScan sc;
+	uint64_t pt[PT_MAX];
+	uint64_t ns[NS_MAX];
+	size_t np;
+	size_t nn;
+	size_t i;
+	size_t k;
+
+	ck_ref(st->m, &r);
+	np = ck_points(c, pt);
+	nn = ck_nset(&r, true, pt, np, ns);
+	__sm_chunk_init(&chunk, (uint8_t *)(uintptr_t)st->m);
+	for (i = 0; i < nn; i++) {
+		const size_t skip = (size_t)ns[i];
+		const size_t want = skip < r.card ? skip : r.card;
+		size_t got;
+
+		sc.n = 0;
+		sc.overflow = false;
+		got = __sm_chunk_scan(&chunk, (__sm_idx_t)start, ck_scan_cb,
+		    skip, &sc);
+		if (got != want || sc.overflow || sc.n != r.card - want)
+			CK_FAIL("scan(skip %zu) skipped %zu delivered %zu, "
+			    "reference %zu/%zu", skip, got, sc.n, want,
+			    r.card - want);
+		for (k = 0; k < sc.n; k++)
+			if (sc.v[k] != start + r.one[want + k])
+				CK_FAIL("scan(skip %zu)[%zu] = %llu, reference "
+				    "%llu", skip, k, (unsigned long long)sc.v[k],
+				    (unsigned long long)(start + r.one[want + k]));
+	}
+	return (true);
+}
+
 /* __sm_word_select on every payload word of the chunk and its
  * complement, for every n below its popcount. */
 static bool
@@ -1133,13 +1253,17 @@ inv_word_select(const CmcWorld *w, CmcWhy *why)
 }
 
 /* __sm_expand_sparse_chunk gives the reference words and capacity flags,
- * and __sm_encode_sparse_chunk turns them back into the same chunk. */
+ * and __sm_encode_sparse_chunk turns them into the canonical chunk for
+ * those words: the same chunk, except that a MIXED payload of 0 or ~0
+ * becomes ZEROS or ONES. */
 static bool
 inv_expand_encode(const CmcWorld *w, CmcWhy *why)
 {
 	const CkState *st = cmc_node(w, 0);
 	__sm_chunk_t chunk;
 	CkRef r;
+	CkState canon;
+	int ncanon = 0;
 	__sm_bitvec_t words[32];
 	__sm_bitvec_t vecs[32];
 	__sm_bitvec_t desc;
@@ -1156,13 +1280,21 @@ inv_expand_encode(const CmcWorld *w, CmcWhy *why)
 		    cf[s] != (r.flags[s] != SM_PAYLOAD_NONE))
 			CK_FAIL("expand slot %d: %016llx cap %d", s,
 			    (unsigned long long)words[s], cf[s]);
+	for (s = 0; s < 32; s++) {
+		if (r.flags[s] != SM_PAYLOAD_NONE)
+			r.flags[s] = r.words[s] == 0 ? SM_PAYLOAD_ZEROS :
+			    r.words[s] == ~UINT64_C(0) ? SM_PAYLOAD_ONES :
+			    SM_PAYLOAD_MIXED;
+		ncanon += r.flags[s] == SM_PAYLOAD_MIXED;
+	}
+	ck_build(&canon, r.flags, r.words);
 	has = __sm_encode_sparse_chunk(words, cf, &desc, vecs, &nv);
-	if (desc != st->m[0] || (size_t)nv != r.nmixed ||
-	    has != (r.highest >= 0))
-		CK_FAIL("encode: desc %016llx nvecs %d has %d",
-		    (unsigned long long)desc, nv, has);
+	if (desc != canon.m[0] || nv != ncanon || has != (r.card > 0))
+		CK_FAIL("encode: desc %016llx nvecs %d has %d, reference %016llx",
+		    (unsigned long long)desc, nv, has,
+		    (unsigned long long)canon.m[0]);
 	for (s = 0; s < nv; s++)
-		if (vecs[s] != st->m[1 + s])
+		if (vecs[s] != canon.m[1 + s])
 			CK_FAIL("encode: payload %d is %016llx", s,
 			    (unsigned long long)vecs[s]);
 	return (true);
@@ -1215,7 +1347,7 @@ inv_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
 		    __builtin_clzll(r.words[k]));
 	}
 	q.np = ck_abs_points(start, 2048, rel, nrel, q.pt);
-	return (ck_valid_iff_agree(&cm, &s, &q, why));
+	return (ck_valid_iff_agree(&cm, &s, &q, ck_mixed_proper(&r), why));
 }
 
 /* Witnesses: the search reaches a chunk sm_validate accepts, and one it
@@ -1348,6 +1480,7 @@ static const CmcProp ck_props[] = {
 	CMC_INVARIANT(Contains, inv_contains),
 	CMC_INVARIANT(Rank, inv_rank),
 	CMC_INVARIANT(Select, inv_select),
+	CMC_INVARIANT(Scan, inv_scan),
 	CMC_INVARIANT(WordSelect, inv_word_select),
 	CMC_INVARIANT(ExpandEncode, inv_expand_encode),
 	CMC_INVARIANT(ValidIffAgree, inv_valid_iff_agree),
@@ -1551,6 +1684,48 @@ inv_rle_helpers(const CmcWorld *w, CmcWhy *why)
 	return (true);
 }
 
+/* __sm_chunk_scan of an RLE chunk at skips that deliver at most a few
+ * thousand indices: it delivers [skip, length) and returns the number
+ * it skipped. */
+static bool
+cr_scan(const CrState *st, const __sm_chunk_t *chunk, CmcWhy *why)
+{
+	const uint64_t L = st->len;
+	const uint64_t skips[6] = { L <= 4096 ? 0 : L, L > 0 ? L - 1 : 0,
+		L > 64 ? L - 64 : 0, L > 65 ? L - 65 : 0, L, L + 1 };
+	CkScan *sc = malloc(sizeof(*sc));
+	size_t i;
+	size_t k;
+	bool ok = true;
+
+	if (sc == NULL)
+		CK_FAIL("out of memory");
+	for (i = 0; ok && i < 6; i++) {
+		const uint64_t want = skips[i] < L ? skips[i] : L;
+		size_t got;
+
+		sc->n = 0;
+		sc->overflow = false;
+		got = __sm_chunk_scan(chunk, 2048, ck_scan_cb,
+		    (size_t)skips[i], sc);
+		if (got != want || sc->overflow || sc->n != L - want) {
+			cmc_why(why, "RLE scan(skip %llu) skipped %zu delivered "
+			    "%zu", (unsigned long long)skips[i], got, sc->n);
+			ok = false;
+		}
+		for (k = 0; ok && k < sc->n; k++) {
+			if (sc->v[k] != 2048 + want + k) {
+				cmc_why(why, "RLE scan(skip %llu)[%zu] = %llu",
+				    (unsigned long long)skips[i], k,
+				    (unsigned long long)sc->v[k]);
+				ok = false;
+			}
+		}
+	}
+	free(sc);
+	return (ok);
+}
+
 /* __sm_chunk_is_set, rank (both values) and select (both values) on
  * every RLE chunk sm_validate admits (1 <= length <= capacity); is_set
  * on every chunk. */
@@ -1615,7 +1790,7 @@ inv_rle_queries(const CmcWorld *w, CmcWhy *why)
 		    off0 != (f0 ? -1 : n - (ssize_t)(C - L)))
 			CK_FAIL("select0(%zd) = %zu off %zd", n, g0, off0);
 	}
-	return (true);
+	return (cr_scan(st, &chunk, why));
 }
 
 static bool
@@ -1642,7 +1817,7 @@ inv_rle_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
 	q.n1 = cr_nset(st, q.ns1);
 	q.n0 = cr_nset(st, q.ns0);
 	ck_shift_ns0(&q, start, iv_card(&s));
-	return (ck_valid_iff_agree(&cm, &s, &q, why));
+	return (ck_valid_iff_agree(&cm, &s, &q, true, why));
 }
 
 /* Witness: some RLE chunk is valid and some is rejected (length 0 or

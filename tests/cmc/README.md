@@ -9,9 +9,9 @@ ship.  Every property compares the library against a reference decoded
 from the chunk words without any `sm.c` helper.
 
 ```sh
-make check     # the bounds below, about 3 minutes with 16 workers
+make check     # the bounds below, about 5 minutes with 16 workers
 make teeth     # v5.9.0's sm.c must fail (the sm_rank NONE bug)
-make mutants   # 15 planted bugs must each be caught (about 6 minutes)
+make mutants   # 16 planted bugs must each be caught (about 8 minutes)
 make LIBCMC=/path/to/libcmc SM_DIR=/path/to/sparsemap check
 ```
 
@@ -44,7 +44,9 @@ never put in slot 31, which would make the chunk RLE).  Actions:
 
 `SET` and `UNSET` target the first, second, second-to-last, and last
 bit of each window slot (`ops=2`), or none (`ops=0`).  With `top=1` the
-map-level property places the chunk at 2^64 - 2048 instead of 0.
+map-level property places the chunk at 2^64 - 2048 instead of 0.  With
+`degen=1` `ASSIGN` can also write MIXED with payload 0 or ~0, shapes no
+writer produces, so the search reaches chunks `sm_validate` must reject.
 
 ### `rle`: one RLE descriptor
 
@@ -61,13 +63,14 @@ Invariants of `chunk`, checked in every reachable state:
 | property | checks |
 |---|---|
 | Canonical | payload words match the MIXED flags; no payload is 0 or ~0; slot 31 is not NONE |
-| Helpers | `__sm_chunk_get_capacity`, `__sm_chunk_get_size`, `__sm_chunk_get_position` (slots 0..33 and SIZE_MAX), `__sm_desc_mixed_mask`, `__sm_desc_none_mask`, `__sm_desc_flag_byte`, `__sm_chunk_popcount`, `__sm_chunk_is_empty`, `__sm_chunk_is_empty_any`, `__sm_chunk_get_run_length`, `__sm_chunk_window_end` |
+| Helpers | `__sm_chunk_get_capacity`, `__sm_chunk_get_size`, `__sm_chunk_get_position` (slots 0..33 and SIZE_MAX), `__sm_desc_mixed_mask`, `__sm_desc_none_mask`, `__sm_desc_flag_byte`, `__sm_chunk_popcount`, `__sm_chunk_window_end`; and, on chunks with no MIXED 0 or ~0, `__sm_chunk_is_empty`, `__sm_chunk_is_empty_any`, and `__sm_chunk_get_run_length` (they read the flags alone) |
 | Contains | `__sm_chunk_is_set` at all 2048 positions, and false at 2048, 4096, and SIZE_MAX |
 | Rank | `__sm_chunk_rank` over every [from, to] pair of boundary points (first, second, second-to-last, and last bit of each window slot and its neighbours, and of the chunk); value true on every chunk whose data slots fit the capacity, value false on every chunk with no NONE slot |
 | Select | `__sm_chunk_select` for both values at every n that is the count of matching bits below a boundary point (and one more), and at 0, 1, and the total and its neighbours: the position, and the remainder handed to the next chunk |
+| Scan | `__sm_chunk_scan` at every skip Select uses, with the chunk at 0 or at the top: the indices it delivers and the count it skipped |
 | WordSelect | `__sm_word_select` for every n below the popcount of every payload word and of its complement |
-| ExpandEncode | `__sm_expand_sparse_chunk` gives the reference words and capacity flags, and `__sm_encode_sparse_chunk` turns them back into the same descriptor, payload words, and has-bits flag |
-| ValidIffAgree | a map holding only this chunk passes `sm_validate` if and only if `sm_contains`, `sm_cardinality`, `sm_minimum`, `sm_maximum`, `sm_rank` (both values), `sm_rank_many`, `sm_select` (both values), `sm_next_member`, `sm_prev_member`, and the locator (contains, rank, select of both values, next, prev) all agree with the reference.  An empty chunk is the one stated exception: rule (h) rejects it. |
+| ExpandEncode | `__sm_expand_sparse_chunk` gives the reference words and capacity flags, and `__sm_encode_sparse_chunk` turns them into the canonical chunk for those words (the same chunk, with a MIXED 0 or ~0 written as ZEROS or ONES): descriptor, payload words, and has-bits flag |
+| ValidIffAgree | a map holding only this chunk passes `sm_validate` if and only if `sm_contains`, `sm_cardinality`, `sm_minimum`, `sm_maximum`, `sm_rank` (both values), `sm_rank_many`, `sm_select` (both values), `sm_scan` (at four skips), `sm_next_member`, `sm_prev_member`, and the locator (contains, rank, select of both values, next, prev) all agree with the reference.  Two shapes may be rejected whatever the readers say: an empty chunk (rule (h)) and, with `degen=1`, a MIXED 0 or ~0 (rule (i)). |
 
 The action property `SetUnset` checks every transition: `SET(b)` leaves
 exactly the old members plus `b` and no NONE slot; `UNSET(b)` removes
@@ -80,7 +83,8 @@ The `rle` model checks `RleHelpers` (the descriptor `__sm_chunk_set_rle`,
 `__sm_chunk_rle_set_capacity`, and `__sm_chunk_rle_set_length` write;
 the RLE accessors; size, position, popcount, run length, emptiness, and
 window end), `RleQueries` (`__sm_chunk_is_set` on every pair; rank and
-select of both values on every valid pair), and `ValidIffAgree`, with
+select of both values and `__sm_chunk_scan` at six skips on every valid
+pair), and `ValidIffAgree`, with
 witnesses for a valid and an invalid pair.
 
 ## The bounds `make check` searches
@@ -101,10 +105,20 @@ count of MIXED and NONE flags below it.  The search therefore covers:
 3. Every single-slot value at each of the 32 slots, each fill, both
    placements.  256 runs.
 4. The 110 RLE capacity and length pairs, at 0 and at the top.  2 runs.
+5. With `degen=1`: every flag and the alphabet's first payload, 0, and
+   ~0 over 3-slot windows at slots 0-2 and 29-31, fills ZEROS, ONES,
+   and NONE, with SET and UNSET.  6 runs.
 
-On werk (2f157f5, libcmc 2.5.0, 16 workers) that is 287 runs,
-7,430,131 distinct states, maximum depth 17, 2 minutes 30 seconds of
-wall time, no violation.
+On werk with libcmc 2.5.0 and 16 workers the sweep is 293 runs,
+8,227,675 distinct states, maximum depth 17, and 5 minutes 20 seconds
+of wall time on a shared host (load about 30).
+
+The sweep passes only on an sm.c with two fixes from the other 5.10
+hardening branches: the `__sm_chunk_scan` NONE fix (H34-1, f12fc98 on
+wip/harden-fuzz, the same change as 47bbcab on wip/harden-readers) and
+sm_validate's check (i) rejecting a MIXED 0 or ~0 (H34-2, a4e8ef2 on
+wip/harden-readers).  Without them Scan and ValidIffAgree fail (see
+Teeth).
 
 ## What is not covered
 
@@ -122,7 +136,7 @@ wall time, no violation.
   between chunks, chunk ordering, and the coalescing and RLE separation
   that `__sm_map_set` and `__sm_map_unset` do across chunks are not
   modelled.  Nor are small-set mode, the buffer bookkeeping (ENOSPC,
-  `__sm_insert_data`), or `__sm_chunk_scan`, `__sm_chunk_next_set`, and
+  `__sm_insert_data`), or `__sm_chunk_next_set` and
   `__sm_chunk_prev_set` directly (the public next/prev readers that use
   them are).
 - RLE capacity and length are the ten boundary values, not every value.
@@ -138,10 +152,19 @@ fail.  It does, on a two-action trace: `ASSIGN(slot 0, NONE)`,
 reports the same chunk as one `sm_validate` accepts while `sm_rank`
 disagrees.
 
-`make mutants` plants 15 one-line bugs (mutants.py lists them) in 13
+The same trace finds the `__sm_chunk_scan` NONE bug (H34-1 in the 5.10
+hardening log, fixed in f12fc98) in v5.9.0 and in 2f157f5:
+`scan(skip 0)[0] = 0, reference 64`, and through `ValidIffAgree` as
+`sm_scan`.  With `degen=1` a two-action trace (one slot MIXED with
+payload 0) finds H34-2 on 2f157f5: `sm_validate accepts, but sm_is_empty
+0, reference 1`.
+
+`make mutants` plants 16 one-line bugs (mutants.py lists them) in 14
 functions: `__sm_chunk_rank` (2), `__sm_chunk_get_position`,
 `__sm_chunk_get_capacity`, `__sm_word_select` (portable and BMI2),
-`__sm_chunk_select`, `__sm_encode_sparse_chunk`,
+`__sm_chunk_select`, `__sm_chunk_scan`, `__sm_encode_sparse_chunk`,
 `__sm_expand_sparse_chunk`, `sm_validate`, `__sm_chunk_set_bit`,
 `__sm_chunk_clr_bit`, `__sm_chunk_rle_get_capacity`, `__sm_chunk_is_set`,
-and `__sm_chunk_popcount`.  The quick bounds (17 runs) catch all 15.
+and `__sm_chunk_popcount`.  The quick bounds (17 runs) catch all 16.
+Run it against an sm.c the model passes (`SM_DIR`), or the live bugs
+mask the planted ones.
