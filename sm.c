@@ -3960,6 +3960,7 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 	__sm_card_invalidate(map);
 
 	if ((small || empty_chunk) && idx < SM_SMALL_MAX_BITS) {
+		const size_t used = map->m_data_used;
 		uint64_t rc_s;
 		uint64_t maxbit;
 		if (empty_chunk) {
@@ -3974,6 +3975,12 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		}
 		rc_s = __sm_small_add(map, idx);
 		if (rc_s == SM_IDX_MAX) {
+			/* A failed add leaves the map as it was, so put back
+			 * the empty chunk-mode header written above. */
+			if (empty_chunk) {
+				__sm_set_chunk_count(map, 0);
+				map->m_data_used = used;
+			}
 			return (SM_IDX_MAX); /* ENOSPC: caller may grow */
 		}
 		if (cur != NULL) {
@@ -3989,23 +3996,34 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		return (idx);
 	}
 
-	/* Chunk-mode path (promote first if the map is still small). */
-	if (small) {
-		if (!__sm_promote(map)) {
-			return (SM_IDX_MAX); /* ENOSPC: caller may grow */
+	/* Chunk-mode path (promote first if the map is still small).  The
+	 * small body is at most 136 bytes; keep a copy so an
+	 * insert that does not fit after the promote can put it back. */
+	{
+		uint8_t saved[SM_SIZEOF_OVERHEAD +
+		    SM_SMALL_MAX_WORDS * sizeof(uint64_t)];
+		const size_t used = map->m_data_used;
+		if (small) {
+			memcpy(saved, map->m_data, used);
+			if (!__sm_promote(map)) {
+				return (SM_IDX_MAX); /* ENOSPC: caller may grow */
+			}
+			if (cur != NULL) {
+				__sm_cursor_reset(cur);
+			}
 		}
-		if (cur != NULL) {
-			__sm_cursor_reset(cur);
+		rc = __sm_map_set(map, idx, true, cur);
+		if (rc != SM_IDX_MAX) {
+			__sm_try_demote(map);
+			if (cur != NULL && __sm_is_small(map)) {
+				__sm_cursor_reset(cur);
+			}
+		} else if (small) {
+			memcpy(map->m_data, saved, used);
+			map->m_data_used = used;
 		}
+		return (rc);
 	}
-	rc = __sm_map_set(map, idx, true, cur);
-	if (rc != SM_IDX_MAX) {
-		__sm_try_demote(map);
-		if (cur != NULL && __sm_is_small(map)) {
-			__sm_cursor_reset(cur);
-		}
-	}
-	return (rc);
 }
 
 /**
