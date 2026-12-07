@@ -2038,10 +2038,10 @@ __sm_chunk_scan(const __sm_chunk_t *chunk, const __sm_idx_t start,
 
 		for (j = 0; j < SM_FLAGS_PER_INDEX_BYTE; j++) {
 			const size_t flags = SM_CHUNK_GET_FLAGS(b, j);
-			if (flags == SM_PAYLOAD_NONE) {
-				/* No capacity in this slot, do not advance position. */
-			} else if (flags == SM_PAYLOAD_ZEROS) {
-				/* All zeroes -- no set bits to skip or scan. */
+			if (flags == SM_PAYLOAD_NONE ||
+			    flags == SM_PAYLOAD_ZEROS) {
+				/* No set bits.  A NONE slot still keeps its 64
+				 * positions, as in sm_contains and sm_rank. */
 				pos += SM_BITS_PER_VECTOR;
 			} else if (flags == SM_PAYLOAD_ONES) {
 				if (skip >= SM_BITS_PER_VECTOR) {
