@@ -35,6 +35,7 @@
  *       -max_total_time=300 -print_final_stats=1
  */
 #include <stdbool.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -410,10 +411,19 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		body = buf == NULL ? NULL : sm_wrap(buf, blen);
 		if (body != NULL) {
 			memcpy(buf, data + WIRE_HEADER, blen);
+			errno = 0;
 			sm_open(body, buf, blen);
 			/* A little-endian stream sm_deserialize accepts has a
-			 * body sm_open must read to the same members. */
-			if (check_map(body, data, size) && des_checked &&
+			 * body sm_open must read to the same members, unless
+			 * a run longer than 0x7FFFF800 bits needs a split the
+			 * exact-size buffer has no room for: sm_open then
+			 * documents ENOSPC, the empty map, and the buffer left
+			 * as it was. */
+			if (errno == ENOSPC) {
+				CHECK(sm_is_empty(body) &&
+				    memcmp(buf, data + WIRE_HEADER, blen) == 0,
+				    "sm_open ENOSPC changed the buffer");
+			} else if (check_map(body, data, size) && des_checked &&
 			    (data[5] & 1) != 0)
 				CHECK(sm_equals(des, body),
 				    "sm_open of an accepted body differs");
