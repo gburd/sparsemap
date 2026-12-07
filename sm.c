@@ -2828,7 +2828,8 @@ __sm_canon_none(__sm_bitvec_t desc)
  *
  * Every rewrite keeps or shrinks the stream, so it works in the
  * caller's buffer.  The walk stops at the first chunk that does not fit
- * in m_data_used; sm_validate rejects that map.
+ * in m_data_used, or whose slot 31 is NONE; sm_validate rejects that
+ * map.
  */
 static void
 __sm_canonicalize(sm_t *map)
@@ -2851,6 +2852,11 @@ __sm_canonicalize(sm_t *map)
 		    __sm_get_chunk_data(map, off) + SM_SIZEOF_OVERHEAD);
 		size = SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
 		if (SM_SIZEOF_OVERHEAD + off + size > map->m_data_used) {
+			return;
+		}
+		/* Not a sparse chunk (check (a) of sm_validate): leave it for
+		 * sm_validate to reject rather than drop it as empty. */
+		if ((chunk.m_data[0] >> 62) == SM_PAYLOAD_NONE) {
 			return;
 		}
 		size -= __sm_canon_mixed(map, off);
@@ -7683,18 +7689,25 @@ sm_validate(const sm_t *map)
 		if (p + SM_SIZEOF_OVERHEAD + chunk_size > end) {
 			return (false);
 		}
-		/* (a) No chunk shape is special-cased here: every descriptor is
-		 * read as a sparse chunk (this build has only one chunk kind).
-		 * __sm_chunk_get_size returned a bounded stride above (at most a
-		 * descriptor word plus 32 payload words), so the walk did not
-		 * over-read; the structural checks below (bounds, chunk-aligned
-		 * start, ascending start, non-overlap, exact count) bound every
-		 * read and reject any malformed stream.  A stream written by the
-		 * sibling variant that happens to set a descriptor's top two bits
-		 * to 01 simply denotes a sparse chunk with its highest vector
-		 * unused; it is accepted only if it is otherwise structurally
-		 * valid and round-trips as an ordinary sparse map.  See the
-		 * header note and the design notes under docs/. */
+		/* (a) every descriptor is read as a sparse chunk (this build
+		 * has only one chunk kind).  __sm_chunk_get_size returned a
+		 * bounded stride above (at most a descriptor word plus 32
+		 * payload words), so the walk did not over-read; the structural
+		 * checks below (bounds, chunk-aligned start, ascending start,
+		 * non-overlap, exact count) bound every read and reject any
+		 * malformed stream.
+		 *
+		 * Slot 31 (descriptor bits 63:62) is never NONE.  The encoder
+		 * here never leaves it NONE (__sm_encode_sparse_chunk), and the
+		 * sibling variant's writers use exactly that pattern to mark a
+		 * chunk of a different kind, whose other 62 bits are not slot
+		 * flags.  Read as sparse flags, such a chunk decodes to members
+		 * the writer did not store, and some of those decodings pass
+		 * every structural check, so reject the pattern outright.  See
+		 * the header note and the design notes under docs/. */
+		if ((chunk.m_data[0] >> 62) == SM_PAYLOAD_NONE) {
+			return (false);
+		}
 		capacity = __sm_chunk_get_capacity(&chunk);
 		/* (h) every chunk holds a member: the writers drop a chunk
 		 * once it empties, and the readers disagree on an empty one
@@ -7711,10 +7724,8 @@ sm_validate(const sm_t *map)
 		 * cardinality count it) or leaves a capacity that sm_offset
 		 * shifts into a map this check rejects.  The writers only emit
 		 * NONE above the highest data slot, and the decode entry points
-		 * rewrite a lower one to ZEROS (__sm_canonicalize).  This build
-		 * has only one chunk kind, so the check runs on every chunk; a
-		 * NONE in slot 31 (the sibling variant reserves bits 63:62 ==
-		 * 01 there) is above every data slot, so it passes.
+		 * rewrite a lower one to ZEROS (__sm_canonicalize).  Slot 31 is
+		 * never NONE (check (a) above).
 		 *
 		 * Slot s occupies descriptor bits 2s+1:2s, and ONES (2#11) and
 		 * MIXED (2#10) are exactly the flags whose HIGH bit is set (the

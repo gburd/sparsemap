@@ -57,12 +57,12 @@
  *   a stretch of adjacent all-ONES sparse chunks (descriptor ~0, no
  *   payload words).
  *
- *   The encoder never leaves the highest vector slot (descriptor bits
- *   63:62) as `01`; keeping it ZEROS/ONES/MIXED makes every emitted
- *   descriptor byte-compatible with the sparse-only wire format.  A
- *   deserialized stream whose descriptor top two bits are `01` is still
- *   read as an ordinary sparse chunk (its highest vector is simply
- *   unused) and accepted only if it is otherwise structurally valid.
+ *   The highest vector slot (descriptor bits 63:62) is never `01`: the
+ *   encoder keeps it ZEROS/ONES/MIXED, and a deserialized stream with a
+ *   descriptor whose top two bits are `01` is rejected.  The sibling
+ *   variant marks a chunk of a different kind with that pattern, and
+ *   reading its bytes as sparse slot flags would yield members its
+ *   writer did not store.
  *
  * **Tier 2 (map):** The top-level sparsemap manages an ordered sequence of
  * chunks, each tagged with a 4-byte starting offset.  The map grows and
@@ -180,9 +180,11 @@
  * must match the walk exactly.  A stream whose bytes do not satisfy
  * these checks is rejected; sm_open() and sm_deserialize() then return
  * `NULL` (or, per the S1 validation contract, an empty map) rather than
- * crashing or mis-decoding.  A same-endian sparse-only stream written
- * by a sibling variant that carries only sparse chunks round-trips
- * through this one.  See the design notes under docs/.
+ * crashing or mis-decoding.  A descriptor whose top two bits are `01`
+ * is rejected too: the sibling variant uses that pattern for a chunk
+ * kind this build does not have.  A same-endian sparse-only stream
+ * written by a sibling variant that carries only sparse chunks
+ * round-trips through this one.  See the design notes under docs/.
  */
 #ifndef SPARSEMAP_H
 #define SPARSEMAP_H
@@ -2046,6 +2048,7 @@ bool sm_flip_range(sm_t *map, uint64_t lo, uint64_t hi);
  *   - no chunk overlaps the span of the one before it
  *   - every chunk holds a member
  *   - bit SM_IDX_MAX is not set (it is not a member)
+ *   - no descriptor's top two bits are `01` (slot 31 is never NONE)
  *   - every stored MIXED payload word has both a set and an unset bit
  *     (the writers store all-zero and all-one words as flags)
  *   - no NONE slot sits below a data slot of a chunk

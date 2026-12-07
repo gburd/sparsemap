@@ -404,28 +404,33 @@ test_sparse_only_contract(void)
 		sm_free(m);
 	}
 
-	/* (2) A foreign 01-top-bit stream is handled SAFELY.  This build has
-	 * no run-length concept, so such a descriptor is read as an ordinary
-	 * sparse chunk: the stream is either accepted as a well-formed sparse
-	 * map (validates + round-trips) or rejected on structural grounds --
-	 * never a crash, over-read, or half-parsed map.  Whatever
-	 * sm_open_copy returns, sm_validate accepts it. */
+	/* (2) A foreign 01-top-bit stream is rejected.  The sibling
+	 * variant's other 62 bits are a length and a capacity, not slot
+	 * flags, so read as sparse they would decode to members its writer
+	 * did not store.  No crash, over-read, or half-parsed map either:
+	 * ASan / UBSan / valgrind enforce that separately. */
 	{
 		uint8_t wire[24];
 
-		/* A chunk-aligned image: read as some sparse set, accepted. */
+		/* A chunk-aligned image. */
 		craft_top01_wire(wire, 0, 1000, 2048);
-		(void)open_is_safe("top01 start=0 len=1000 cap=2048", wire,
-		    sizeof(wire));
+		CHECK(!open_is_safe("top01 start=0 len=1000 cap=2048", wire,
+		    sizeof(wire)));
 
 		/* Full-capacity fields. */
 		craft_top01_wire(wire, 0, 2048, 2048);
-		(void)open_is_safe("top01 start=0 len=2048 cap=2048", wire,
-		    sizeof(wire));
+		CHECK(!open_is_safe("top01 start=0 len=2048 cap=2048", wire,
+		    sizeof(wire)));
 
 		/* Huge length/capacity fields. */
 		craft_top01_wire(wire, 0, 0x7FFFFFFF, 0x7FFFFFFF);
-		(void)open_is_safe("top01 huge len/cap", wire, sizeof(wire));
+		CHECK(!open_is_safe("top01 huge len/cap", wire, sizeof(wire)));
+
+		/* A length whose bits read as two ONES slots: the one image
+		 * here that is structurally valid as a sparse chunk. */
+		craft_top01_wire(wire, 0, 497, 2048);
+		CHECK(!open_is_safe("top01 start=0 len=497 cap=2048", wire,
+		    sizeof(wire)));
 
 		/* A non-chunk-aligned start MUST be rejected structurally: the
 		 * chunk-start alignment check catches it regardless of the
@@ -438,12 +443,9 @@ test_sparse_only_contract(void)
 				sm_free(o);
 		}
 
-		/* A same-bytes wrapped copy: sm_open_copy accepts whatever
-		 * sm_validate accepts, and what it returns validates.  It may
-		 * accept more: the decode entry points rewrite older shapes
-		 * sm_validate rejects in memory (here the two MIXED slots read
-		 * zero payload words, which become ZEROS).  There is no
-		 * over-read on the tight buffer (enforced by ASan/valgrind). */
+		/* A same-bytes wrapped copy: sm_validate rejects it in memory,
+		 * as sm_open_copy does.  There is no over-read on the tight
+		 * buffer (enforced by ASan/valgrind). */
 		craft_top01_wire(wire, 0, 1000, 2048);
 		{
 			sm_t *w = sm_create(sizeof(wire) + 64);
@@ -454,16 +456,14 @@ test_sparse_only_contract(void)
 			int v = sm_validate(w);
 			/* open_copy on the same bytes must agree with validate. */
 			sm_t *o = sm_open_copy(wire, sizeof(wire), 64);
-			CHECK(o != NULL || v == 0);
-			if (o) {
-				CHECK(sm_validate(o));
+			CHECK(v == 0 && o == NULL);
+			if (o)
 				sm_free(o);
-			}
 			sm_free(w);
 		}
 	}
 	fprintf(stderr,
-	    "  never emits 01-top-bit descriptor; foreign 01 stream handled safely ok\n");
+	    "  never emits 01-top-bit descriptor; foreign 01 stream rejected ok\n");
 }
 
 int

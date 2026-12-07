@@ -139,7 +139,10 @@ main(void)
 
 	/* (a) An RLE-flagged descriptor: this RLE-free build cannot
 	 * represent one, so sm_validate rejects any chunk carrying the RLE
-	 * flag (top two bits 01) regardless of its length/capacity fields. */
+	 * flag (top two bits 01) regardless of its length/capacity fields.
+	 * This particular one (length 5000 over capacity 100) is also
+	 * structurally invalid read as sparse; the cases after (e) are
+	 * not. */
 	memset(body, 0, sizeof body);
 	o = put(0, 1);
 	o = put(o, 0);
@@ -172,13 +175,55 @@ main(void)
 	}
 	CHECK(reject("RLE-flagged chunks", o) == 0);
 
-	/* (h) a chunk with no member (here all-NONE).  The writers never
-	 * leave one, and through 5.8.5 sm_split could; sm_minimum then
-	 * reported 0.  sm_open_copy drops it so the rest of the map opens. */
+	/* (a) RLE-flagged descriptors that read as a structurally valid
+	 * sparse chunk.  The RLE build writes sm_add_range(m, 0, 497) as one
+	 * chunk at 0 with descriptor 0x40000400000001f1 (length 497,
+	 * capacity 2048); read as sparse flags that is slots 2 and 3 ONES,
+	 * members [128, 256), and through no-rle 5.9.0 it loaded as that.
+	 * The second is a one-bit run at 4096 after a sparse chunk holding
+	 * member 36, which loaded as {36} alone.  Every entry point must
+	 * refuse both, and sm_validate must reject them in memory. */
+	{
+		static const uint64_t descs[2] = {
+			UINT64_C(0x40000400000001f1),
+			(UINT64_C(1) << 62) | (UINT64_C(2048) << 31) | 1
+		};
+		int k;
+		for (k = 0; k < 2; k++) {
+			sm_t *m, *raw;
+			memset(body, 0, sizeof body);
+			if (k == 0) {
+				o = put(0, 1);
+				o = put(o, 0);
+				o = put(o, descs[k]);
+			} else {
+				o = put(0, 2);
+				o = put(o, 0);
+				o = put(o, 2);
+				o = put(o, (uint64_t)1 << 36);
+				o = put(o, 4096);
+				o = put(o, descs[k]);
+			}
+			raw = sm_wrap(body, sizeof body);
+			CHECK(raw != NULL);
+			raw->m_data_used = o;
+			CHECK(!sm_validate(raw));
+			sm_free(raw);
+			CHECK(reject("RLE flag, valid as sparse", o) == 0);
+			m = sm_open_copy(body, o, 64);
+			CHECK(m == NULL);
+			sm_free(m);
+		}
+	}
+
+	/* (h) a chunk with no member (here NONE in every slot but 31).  The
+	 * writers never leave one, and through 5.8.5 sm_split could;
+	 * sm_minimum then reported 0.  sm_open_copy drops it so the rest of
+	 * the map opens. */
 	memset(body, 0, sizeof body);
 	o = put(0, 2);
 	o = put(o, 4096);
-	o = put(o, UINT64_C(0x5555555555555555));
+	o = put(o, UINT64_C(0x1555555555555555));
 	o = put(o, 8192);
 	o = put(o, 2);
 	o = put(o, 1);

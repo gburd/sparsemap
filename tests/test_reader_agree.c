@@ -14,9 +14,10 @@
  * i * 64 + b), and each library reader must give the same answer.
  *
  * This build has one chunk kind, so every descriptor is a sparse one,
- * including one whose slot 31 is NONE (top two bits 01).  The mainline
- * copy of this test also generates and models the RLE chunks this
- * build cannot represent.
+ * and it rejects a descriptor whose slot 31 is NONE (top two bits 01),
+ * the sibling variant's RLE marker; the reference and the model reject
+ * it too.  The mainline copy of this test also generates and models
+ * the RLE chunks this build cannot represent.
  *
  * Shapes the writers never produce are rewritten by the decode entry
  * points, so they are accepted and checked like any other body.
@@ -187,6 +188,8 @@ ref_decode(ref_t *r, const uint8_t *b, size_t n, int *overlap)
 			off += 16;
 			if (r->nstarts < MAX_CHUNKS)
 				r->starts[r->nstarts++] = start;
+			if ((desc >> 62) == 1)
+				return (0); /* the sibling's RLE marker */
 			{
 				unsigned s;
 				for (s = 0; s < 32; s++) {
@@ -437,7 +440,7 @@ fail(const char *what, uint64_t at, uint64_t got, uint64_t want)
  * Canonicalize body b (n bytes) the way the loaders must: drop empty
  * chunks, and turn MIXED 0/~0 into flags and NONE below data into
  * ZEROS.  Writes the result to out and returns its length, or 0 when
- * the body does not parse.  This is an independent model of
+ * the body does not parse or holds a descriptor whose slot 31 is NONE.  This is an independent model of
  * __sm_canonicalize for the test below.
  */
 static size_t
@@ -459,6 +462,8 @@ model_canon(const uint8_t *b, size_t n, uint8_t *out)
 		st = get(b + off);
 		d = get(b + off + 8);
 		off += 16;
+		if ((d >> 62) == 1)
+			return (0);
 		{
 			uint64_t nd = d, words[32];
 			unsigned nw = 0, top = 0, k;

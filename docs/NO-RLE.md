@@ -36,20 +36,20 @@ maintained together; the mainline stays the RLE version.
   A stream that fails any of these is rejected; `sm_open()` /
   `sm_deserialize()` return `NULL` (or, per the S1 contract, an empty
   map) rather than crashing or mis-decoding.
-- **A foreign `01`-top-bit descriptor is now read as an ordinary sparse
-  chunk.**  The sibling RLE variant marks a run-length chunk with the
-  descriptor top-two-bits pattern `01`.  Because this build has no RLE
-  concept, those same bytes simply denote a sparse chunk whose highest
-  vector is unused.  Such a stream is *accepted* when it is otherwise
-  structurally valid — it validates and round-trips as a perfectly
-  ordinary sparse map — and *rejected* only when it violates a
-  structural rule (for example a non-chunk-aligned start).  This is
-  correct for an RLE-agnostic reader: the byte pattern denotes a sparse
-  chunk now, and no over-read, crash, or malformed-map acceptance is
-  possible (proven under ASan + UBSan + valgrind; see
-  `tests/test_chunk_transitions.c`, `test_sparse_only_contract`).  A
-  same-endian, sparse-only stream that carries no RLE chunk still
-  round-trips between the two variants.
+- **A foreign `01`-top-bit descriptor is rejected.**  The sibling RLE
+  variant marks a run-length chunk with the descriptor top-two-bits
+  pattern `01`, and its other 62 bits are a length and a capacity, not
+  slot flags.  Read as a sparse chunk, those bits decode to members the
+  writer did not store, and for some run lengths that decoding passes
+  every structural check: through 5.9.0 this build accepted 1313 of
+  20000 random RLE-build streams that hold a run, each as a valid map
+  with the wrong members (a run `[0, 497)` loaded as `[128, 256)`).
+  `sm_validate()` now rejects any descriptor whose slot 31 is NONE, so
+  `sm_open()` / `sm_open_copy()` / `sm_deserialize()` refuse such a
+  stream.  This build's encoder never leaves slot 31 NONE (see
+  `tests/test_chunk_transitions.c`, `test_sparse_only_contract`), so
+  nothing it wrote is affected.  A same-endian, sparse-only stream that
+  carries no RLE chunk still round-trips between the two variants.
 
 - **A long run costs one chunk per 2048 bits.**  An all-ONES chunk is
   16 bytes (start plus descriptor), so a run of 2^31 bits is 2^20

@@ -10,9 +10,9 @@
  * chunk with no ONES or MIXED slot.
  *
  * The RLE-free variant has no RLE chunk.  The second empty shape here is
- * the descriptor the RLE variant writes for a length-0 run, which this
- * reader takes as a sparse chunk whose slots 21 and 31 are NONE and the
- * rest ZEROS: empty all the same.
+ * a chunk whose slots 21 and 30 are NONE and the rest ZEROS: empty all
+ * the same.  (The RLE variant's length-0 run has the same bits with
+ * slot 31 NONE instead of 30, which sm_validate rejects outright.)
  *
  * A 5.8.5 stream can hold such a chunk, so the readers (sm_open,
  * sm_open_copy, sm_deserialize) drop empty chunks before validating:
@@ -142,10 +142,9 @@ mk(int empty_at, int rle)
 	 * placed first, between, or last (empty_at 0, 1, 2). */
 	const uint64_t empty_start = empty_at == 0 ? 0 :
 	    empty_at == 1 ? 8192 : 20480;
-	/* The RLE variant's length-0 run (flag 01 in bits 63:62, capacity
-	 * 2048 in bits 61:31): here slots 21 and 31 NONE, the rest ZEROS. */
+	/* Slots 21 and 30 NONE, the rest ZEROS. */
 	const uint64_t empty_desc =
-	    rle ? (UINT64_C(1) << 62) | (UINT64_C(2048) << 31) : 0;
+	    rle ? (UINT64_C(1) << 60) | (UINT64_C(2048) << 31) : 0;
 	size_t n = 1;
 
 	body[0] = 3;
