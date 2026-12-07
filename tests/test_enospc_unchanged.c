@@ -16,12 +16,19 @@
  * bytes a caller may have persisted or compared had changed.  In the
  * no-rle variant the [0, 94) case already fails in the promote; a map
  * {0} with a little slack promotes and then fails the insert.
+ *
+ * The in-place set operations build the result out of place and copy it
+ * in.  The out-of-place constructors return NULL for an empty result and
+ * for an allocation failure alike, and the in-place wrappers took every
+ * NULL as "empty": a failed allocation cleared dst and returned it as a
+ * success.  They must return NULL and leave dst alone.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
 
 #include <errno.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +104,60 @@ add_past_small(void)
 	sm_free(m);
 }
 
+/* Fails the next allocation once armed. */
+static bool fail_next;
+
+static void *
+failing_malloc(size_t n)
+{
+	if (fail_next) {
+		fail_next = false;
+		return (NULL);
+	}
+	return (malloc(n));
+}
+
+/* Each in-place set op with its first allocation failing. */
+static void
+inplace_alloc_failure(void)
+{
+	static sm_t *(*const fns[4])(sm_t *, const sm_t *) = {
+		sm_union_inplace, sm_intersection_inplace,
+		sm_difference_inplace, sm_xor_inplace
+	};
+	static const char *const names[4] = { "sm_union_inplace",
+		"sm_intersection_inplace", "sm_difference_inplace",
+		"sm_xor_inplace" };
+	const sm_allocator_t hooks = { failing_malloc, NULL, NULL };
+	const sm_allocator_t libc = { NULL, NULL, NULL };
+	int k;
+	for (k = 0; k < 4; k++) {
+		sm_t *dst = sm_create(4096);
+		sm_t *src = sm_create(4096);
+		sm_t *rc;
+		snap_t s;
+		sm_add(dst, 5000);
+		sm_add(dst, 9000);
+		sm_add(src, 9000);
+		sm_add(src, 20000);
+		take(&s, dst);
+		sm_set_allocator(hooks);
+		fail_next = true;
+		rc = fns[k](dst, src);
+		fail_next = false;
+		sm_set_allocator(libc);
+		if (rc != NULL || dst->m_data_used != s.used ||
+		    memcmp(dst->m_data, s.b, s.used) != 0) {
+			fprintf(stderr, "%s: allocation failure gave %s with "
+			    "%zu members (want NULL, 2 members)\n", names[k],
+			    rc == NULL ? "NULL" : "dst", sm_cardinality(dst));
+			failures++;
+		}
+		sm_free(dst);
+		sm_free(src);
+	}
+}
+
 /* sm_add past the small-set span into a small-set map {0} with 16
  * bytes of slack: the promote fits, the new chunk does not. */
 static void
@@ -122,6 +183,7 @@ main(void)
 	add_into_empty();
 	add_past_small();
 	add_past_small_slack();
+	inplace_alloc_failure();
 	if (failures) {
 		fprintf(stderr, "test_enospc_unchanged: %d failures\n",
 		    failures);
