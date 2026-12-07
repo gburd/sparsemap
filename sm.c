@@ -539,9 +539,10 @@ enum __SM_CHUNK_INFO {
 	SM_NEEDS_TO_SHRINK = 2
 };
 
-/* Check (f) in sm_validate finds the highest data-bearing slot by masking
- * the HIGH bit of every flag (0xAAAA...).  That is only right while ONES
- * and MIXED are exactly the two flags with the high bit set. */
+/* Check (f) in sm_validate and __sm_canon_none find the highest
+ * data-bearing slot by masking the HIGH bit of every flag (0xAAAA...).
+ * That is only right while ONES and MIXED are exactly the two flags with
+ * the high bit set. */
 _Static_assert((SM_PAYLOAD_ONES & 2) != 0 && (SM_PAYLOAD_MIXED & 2) != 0 &&
     (SM_PAYLOAD_NONE & 2) == 0 && (SM_PAYLOAD_ZEROS & 2) == 0,
     "check (f) in sm_validate relies on the flag encoding");
@@ -4321,6 +4322,29 @@ __sm_canon_mixed(sm_t *map, size_t off)
 }
 
 /*
+ * Turn every NONE flag below the highest data-bearing slot of a sparse
+ * descriptor into ZEROS and return the new descriptor.  A NONE slot and
+ * a ZEROS slot both hold no member at the same 64 positions; only the
+ * capacity differs, and NONE there is the shape check (f) of
+ * sm_validate rejects.  The flag occupies no payload word either way,
+ * so the chunk keeps its size.
+ */
+static __sm_bitvec_t
+__sm_canon_none(__sm_bitvec_t desc)
+{
+	const __sm_bitvec_t hi = desc & SM_DESC_HI_BITS;
+	__sm_bitvec_t below;
+	if (hi == 0) {
+		return (desc);
+	}
+	/* Bits up to and including the highest data slot's flag pair. */
+	below = ~(__sm_bitvec_t)0 >> SM_CLZ64(hi);
+	/* NONE (2#01) to ZEROS (2#00) clears the low bit of each NONE
+	 * flag in range; no other flag has the 01 pattern. */
+	return (desc & ~((__sm_desc_none_mask(desc) >> 1) & below));
+}
+
+/*
  * Rewrite a chunk-mode map read from untrusted bytes into the canonical
  * form sm_validate checks, before it is validated, without changing a
  * member.  Older writers left shapes the current ones never do, and the
@@ -4336,6 +4360,9 @@ __sm_canon_mixed(sm_t *map, size_t off)
  *     ONES flag (writers through 5.2.0 stored them).  sm_maximum and
  *     sm_minimum reported a bit that is not a member, and sm_is_empty
  *     said false with sm_cardinality 0.
+ *   - A NONE flag below a data-bearing slot becomes ZEROS (writers
+ *     through 5.2.0 left them).  sm_offset shifted the NONE along and
+ *     built a map sm_validate rejects.
  *
  * The walk stops at the first chunk that does not fit in m_data_used;
  * sm_validate rejects that map.
@@ -4366,6 +4393,7 @@ __sm_canonicalize(sm_t *map)
 		}
 		if (!__sm_chunk_is_rle(&chunk)) {
 			size -= __sm_canon_mixed(map, off);
+			chunk.m_data[0] = __sm_canon_none(chunk.m_data[0]);
 		}
 		if (__sm_chunk_is_empty_any(&chunk)) {
 			__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off, size);
@@ -10158,43 +10186,32 @@ sm_validate(const sm_t *map)
 		if (__sm_chunk_is_empty_any(&chunk)) {
 			return (false);
 		}
-		/* (f) sparse descriptor shape: every data-bearing slot
-		 * (SM_PAYLOAD_ONES / SM_PAYLOAD_MIXED) must lie within the
-		 * chunk's measured capacity.  __sm_chunk_get_capacity reports
-		 * SM_CHUNK_MAX_CAPACITY minus 64 bits per SM_PAYLOAD_NONE flag
-		 * wherever that flag sits, but the slot-indexed readers (rank /
-		 * cardinality / select / minimum / maximum) place a slot's bits
-		 * at its fixed position slot*64 while the capacity-bounded
-		 * readers (contains / next_member) stop at start+capacity.  When
-		 * a NONE flag sits below a data-bearing slot the two disagree:
-		 * sm_cardinality counts the high slot's bits, sm_next_member /
-		 * sm_contains skip them.  The encoder never emits such a chunk
-		 * (every data-bearing slot it writes fits inside the reduced
-		 * capacity), so reject any crafted buffer that violates this --
-		 * it is the one sparse shape sm_validate used to accept while
-		 * the readers answered inconsistently.  NONE in slot 31 is the
-		 * RLE marker and is handled by the RLE path above.
+		/* (f) sparse descriptor shape: no SM_PAYLOAD_NONE flag sits
+		 * below a data-bearing slot (SM_PAYLOAD_ONES / MIXED).  A NONE
+		 * flag removes 64 bits from __sm_chunk_get_capacity wherever it
+		 * sits, while every reader addresses slot s at s * 64, so a
+		 * NONE below a data slot either pushes data past the capacity
+		 * (contains / next_member then skip it while rank and
+		 * cardinality count it) or leaves a capacity that sm_offset
+		 * shifts into a map this check rejects.  The writers only emit
+		 * NONE above the highest data slot, and the decode entry points
+		 * rewrite a lower one to ZEROS (__sm_canonicalize).  NONE in
+		 * slot 31 is the RLE marker, handled by the RLE path above.
 		 *
 		 * Slot s occupies descriptor bits 2s+1:2s, and ONES (2#11) and
 		 * MIXED (2#10) are exactly the flags whose HIGH bit is set (the
 		 * _Static_assert after the SM_PAYLOAD_* enum pins this).  So
 		 * hi = desc & 0xAAAA... has bit 2s+1 set iff slot s carries
-		 * data; hi == 0 means no data slot (accept); otherwise the top
-		 * set bit 63 - clz(hi) is odd, = 2s+1 for the highest data slot
-		 * s, and halving it gives s (0..31, so (s+1)*64 cannot
-		 * overflow).  One mask and one count-leading-zeros per chunk:
-		 * the 5.8.1 form scanned all 32 slots and cost ~75% of
-		 * sm_open_copy on real maps.  SM_CLZ64 is undefined at 0, hence
-		 * the hi != 0 guard. */
+		 * data, and the bits up to the top set bit of hi cover every
+		 * slot up to the highest data slot.  The NONE mask has bit 2s+1
+		 * set iff slot s is NONE; any overlap is a NONE below data.
+		 * SM_CLZ64 is undefined at 0, hence the hi != 0 guard. */
 		if (!__sm_chunk_is_rle(&chunk)) {
-			const __sm_bitvec_t hi = chunk.m_data[0] &
-			    (__sm_bitvec_t)UINT64_C(0xAAAAAAAAAAAAAAAA);
-			if (hi != 0) {
-				const size_t highest_data =
-				    (size_t)(63 - SM_CLZ64(hi)) / 2;
-				if ((highest_data + 1) *
-				        (size_t)SM_BITS_PER_VECTOR > capacity)
-					return (false);
+			const __sm_bitvec_t hi = chunk.m_data[0] & SM_DESC_HI_BITS;
+			if (hi != 0 &&
+			    (__sm_desc_none_mask(chunk.m_data[0]) &
+			        (~(__sm_bitvec_t)0 >> SM_CLZ64(hi))) != 0) {
+				return (false);
 			}
 			/* (i) every stored MIXED word holds both a set and an
 			 * unset bit.  The writers store an all-zero word as a
