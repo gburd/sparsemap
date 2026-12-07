@@ -76,6 +76,16 @@ test_desc_popcount = executable('test_desc_popcount',
   c_args : test_defines + ['-Wno-unused-function'],
 )
 test('test_desc_popcount', test_desc_popcount, timeout : 300)
+
+# The batched queries in a SPARSEMAP_DIAGNOSTIC build: like
+# test_desc_popcount, this compiles its own copy of ../sm.c (with the
+# diagnostic checks on), so every build of the suite covers that code.
+test_batch_diag = executable('test_batch_diag',
+  'test_batch_diag.c',
+  include_directories : inc,
+  c_args : test_defines + ['-Wno-unused-function'],
+)
+test('test_batch_diag', test_batch_diag, timeout : 60)
 if host_machine.cpu_family() == 'x86_64' and cc.has_argument('-mbmi2')
   test_desc_popcount_bmi2 = executable('test_desc_popcount_bmi2',
     'test_desc_popcount.c',
@@ -159,31 +169,8 @@ executable('sparsemap_soak',
   build_by_default : false,
 )
 
-# libFuzzer harness for the deserialization path.  Requires clang
-# with -fsanitize=fuzzer support.  Disabled by default; enable with
-#   meson setup builddir-fuzz -Dfuzz=enabled
-fuzz_opt = get_option('fuzz')
-if fuzz_opt.allowed()
-  if cc.get_id() != 'clang'
-    if fuzz_opt.enabled()
-      error('fuzz requires clang (-fsanitize=fuzzer is clang-only)')
-    endif
-  else
-    fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-g', '-O1']
-    executable('fuzz_deserialize',
-      'fuzz_deserialize.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
-    # Mutating harness: reaches the write paths fuzz_deserialize cannot.
-    executable('fuzz_mutate',
-      'fuzz_mutate.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
-  endif
-endif
+# libFuzzer targets and their corpus replay (tests/fuzz/).  The replay
+# drivers build with any compiler and run in the suite; the libFuzzer
+# builds need clang and -Dfuzz=enabled:
+#   CC=clang meson setup builddir-fuzz -Dfuzz=enabled
+subdir('fuzz')

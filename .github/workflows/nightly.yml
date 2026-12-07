@@ -1,0 +1,117 @@
+name: Nightly
+
+# The long versions of the cross-implementation checks in ci.yml: a
+# 30-minute Zig/C differential soak, 20 minutes of each libFuzzer
+# target, and the wire corpus with the Rust crate from ports/rust as a
+# fourth implementation.  The seed rotates daily: it is the date
+# (YYYYMMDD) times 100 plus the shard, printed in the log, so a failing
+# night can be replayed with `zig build diff -- --seed N --seconds S`.
+# Crash inputs and the soak log are uploaded as artifacts on failure.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Zig/C differential soak (30 min)
+        working-directory: zig/interop
+        run: |
+          set -o pipefail
+          seed=$(( $(date -u +%Y%m%d) * 100 ))
+          echo "seed ${seed}"
+          zig build diff -- --seed "${seed}" --seconds 1800 2>&1 | tee "$RUNNER_TEMP/soak.log"
+
+      - name: Upload the soak log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: soak-log
+          path: ${{ runner.temp }}/soak.log
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: fuzz_deserialize
+            seeds: tests/fuzz-corpus tests/fuzz/corpus/deserialize
+          - target: fuzz_ops
+            seeds: tests/fuzz/corpus/ops
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang meson ninja-build pkg-config
+
+      - name: Build the libFuzzer targets
+        env:
+          CC: clang
+        run: |
+          meson setup builddir-fuzz -Dfuzz=enabled -Dbenchmarks=false -Dexamples=false
+          ninja -C builddir-fuzz tests/fuzz/${{ matrix.target }}
+
+      - name: Fuzz ${{ matrix.target }} (20 min)
+        run: |
+          set -eu
+          mkdir -p fuzz-artifacts work
+          # Keep going after a crash so one night collects every input
+          # that fails; then fail the job if any was saved.
+          builddir-fuzz/tests/fuzz/${{ matrix.target }} work ${{ matrix.seeds }} \
+              -fork="$(nproc)" -ignore_crashes=1 -ignore_timeouts=1 \
+              -ignore_ooms=1 -timeout=60 -rss_limit_mb=4096 \
+              -max_total_time=1200 -print_final_stats=1 \
+              -artifact_prefix=fuzz-artifacts/ || true
+          if ls fuzz-artifacts/crash-* >/dev/null 2>&1; then
+            ls -l fuzz-artifacts
+            exit 1
+          fi
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ matrix.target }}-crashes
+          path: fuzz-artifacts/
+
+  # The wire corpus with every implementation: C and Zig from this
+  # branch, the RLE-free C library from no-rle, and the Rust crate from
+  # ports/rust (built with the runner's cargo).
+  wire-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Fetch the no-rle library and the Rust crate
+        run: |
+          set -eu
+          mkdir -p .ci/no-rle .ci/rust-branch
+          git fetch --depth=1 origin no-rle
+          git show FETCH_HEAD:sm.c > .ci/no-rle/sm.c
+          git show FETCH_HEAD:sm.h > .ci/no-rle/sm.h
+          git fetch --depth=1 origin ports/rust
+          git archive FETCH_HEAD rust | tar -x -C .ci/rust-branch
+
+      - name: Wire corpus (C, Zig, no-rle and Rust)
+        run: |
+          NO_RLE_SRC="$PWD/.ci/no-rle" RUST_DIR="$PWD/.ci/rust-branch/rust" \
+              scripts/wire_corpus.sh "$RUNNER_TEMP/wire-corpus"

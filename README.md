@@ -106,6 +106,7 @@ sm_free(map);
 - **[docs/ROADMAP.md](docs/ROADMAP.md)** — what is settled (SIMD,
   thread safety, version lockstep) and what is actually open.
 - **[man/sparsemap.3](man/sparsemap.3)** — Unix manual page.
+- **Zig**: [zig/README.md](zig/README.md) documents the native Zig port.
 
 The full documentation set lives under [docs/](docs/) in the
 repository and renders on the code host.  Generated Doxygen API docs

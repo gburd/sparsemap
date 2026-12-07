@@ -386,6 +386,35 @@ main(void)
 		sm_free(o);
 	}
 
+	/* Split past the end of an RLE run but inside its capacity.  The
+	 * add-then-remove leaves the run [0, 6144) in a chunk of capacity
+	 * 8192.  Splitting anywhere in [6144, 8192) used to separate that
+	 * chunk at idx: at the run's end it put an empty RLE chunk in
+	 * `other`, past it an empty sparse chunk in `map`, and neither map
+	 * validated. */
+	{
+		const uint64_t at[3] = { 6144, 7000, 8191 };
+		int k;
+		for (k = 0; k < 3; k++) {
+			sm_t *m = sm_create(4096);
+			sm_t *o = sm_create(4096);
+			CHECK(m != NULL && o != NULL);
+			CHECK(sm_add_range(m, 0, 6144));
+			CHECK(sm_add(m, 6144) == 6144);
+			CHECK(sm_remove(m, 6144) == 6144);
+			CHECK(sm_add(m, 100000) == 100000);
+			CHECK(sm_split(m, at[k], o) == at[k]);
+			CHECK(sm_validate(m));
+			CHECK(sm_validate(o));
+			CHECK(sm_cardinality(m) == 6144);
+			CHECK(sm_maximum(m) == 6143);
+			CHECK(sm_cardinality(o) == 1);
+			CHECK(sm_minimum(o) == 100000);
+			sm_free(m);
+			sm_free(o);
+		}
+	}
+
 	/* Split at a point that lands in a GAP between two chunks: the run
 	 * just below the split must stay in `map`, not move to `other`. */
 	{

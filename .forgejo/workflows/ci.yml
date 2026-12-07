@@ -229,11 +229,24 @@ jobs:
       - name: Build
         run: ninja -C builddir-fuzz
 
-      - name: Smoke fuzz (60s)
+      - name: Smoke fuzz (60s per target)
         run: |
-          mkdir -p tests/fuzz-corpus  # corpus is committed; ensure dir exists
-          builddir-fuzz/tests/fuzz_deserialize tests/fuzz-corpus \
-              -max_total_time=60 -print_final_stats=1
+          # New units go to a scratch directory, not the checked-in seeds.
+          mkdir -p fuzz-artifacts work-deserialize work-ops
+          builddir-fuzz/tests/fuzz/fuzz_deserialize work-deserialize \
+              tests/fuzz-corpus tests/fuzz/corpus/deserialize -max_total_time=60 -print_final_stats=1 \
+              -artifact_prefix=fuzz-artifacts/
+          builddir-fuzz/tests/fuzz/fuzz_ops work-ops tests/fuzz/corpus/ops \
+              -max_total_time=60 -timeout=60 -print_final_stats=1 \
+              -artifact_prefix=fuzz-artifacts/
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e  # v4
+        with:
+          name: fuzz-smoke-crashes
+          path: fuzz-artifacts/
+          if-no-files-found: ignore
 
   # Property-based tests against the official Hegel C library
   # (hegeldev/hegel-rust hegel-c): an in-process FFI, so we just need
@@ -296,3 +309,100 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$PWD/.hegel/lib:${LD_LIBRARY_PATH:-}"
           meson test -C builddir-hegel hegel hegel_white --print-errorlogs
+
+  # The native Zig port in zig/: format check, the library tests (Debug,
+  # ReleaseSafe and ReleaseFast), the interop package (wire tests against
+  # the C library, the examples and a short differential soak), and the
+  # library tests on big-endian s390x under qemu-user.  Zig 0.16.0 is
+  # downloaded from ziglang.org and checked against its published
+  # SHA-256.
+  zig:
+    runs-on: codeberg-medium
+    env:
+      ZIG_VERSION: 0.16.0
+      ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils qemu-user
+
+      - name: Checkout
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Zig
+        run: |
+          set -eu
+          tarball="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -sSfL -o "$tarball" "https://ziglang.org/download/${ZIG_VERSION}/${tarball}"
+          echo "${ZIG_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$HOME/zig"
+          tar -xJf "$tarball" -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: zig fmt --check
+        working-directory: zig
+        run: zig fmt --check .
+
+      - name: Library tests
+        working-directory: zig
+        run: zig build test --summary all
+
+      - name: Interop tests (wire, examples, soak)
+        working-directory: zig/interop
+        run: zig build test --summary all
+
+      - name: Big-endian library tests (s390x under qemu)
+        working-directory: zig
+        run: zig test src/sparsemap.zig -target s390x-linux -OReleaseFast --test-cmd qemu-s390x --test-cmd-bin
+
+  # The implementations check each other: the Zig port against the C
+  # library (wire tests and a differential soak whose seed is the run
+  # number), and the cross-language wire corpus, in which the C, Zig
+  # and no-rle writers each write every shape and every reader reads
+  # every stream.  On ports/rust the corpus also covers the Rust crate.
+  # The long versions run nightly (nightly.yml).
+  cross:
+    runs-on: codeberg-medium
+    env:
+      ZIG_VERSION: 0.16.0
+      ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gcc xz-utils
+
+      - name: Checkout
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Zig
+        run: |
+          set -eu
+          tarball="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -sSfL -o "$tarball" "https://ziglang.org/download/${ZIG_VERSION}/${tarball}"
+          echo "${ZIG_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$HOME/zig"
+          tar -xJf "$tarball" -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Fetch the no-rle library source
+        run: |
+          set -eu
+          git fetch --depth=1 origin no-rle
+          mkdir -p .ci/no-rle
+          git show FETCH_HEAD:sm.c > .ci/no-rle/sm.c
+          git show FETCH_HEAD:sm.h > .ci/no-rle/sm.h
+
+      - name: Zig/C wire tests (both directions, both byte orders)
+        working-directory: zig/interop
+        run: zig build wire --summary all
+
+      - name: Zig/C differential soak (60 s)
+        working-directory: zig/interop
+        run: |
+          echo "seed ${GITHUB_RUN_NUMBER}; rerun with the same seed to reproduce"
+          zig build diff -- --seed "${GITHUB_RUN_NUMBER}" --seconds 60
+
+      - name: Wire corpus (C, Zig and no-rle write; every reader reads)
+        run: NO_RLE_SRC="$PWD/.ci/no-rle" scripts/wire_corpus.sh "$RUNNER_TEMP/wire-corpus"

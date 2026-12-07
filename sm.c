@@ -6272,7 +6272,7 @@ sm_get_size(sm_t *map)
 	 * chunk-walking size recompute must not run on a small body. */
 	if (__sm_is_small(map))
 		return (map->m_data_used);
-	if (map->m_data_used) {
+	if (map->m_data_used >= SM_SIZEOF_OVERHEAD) {
 		const size_t size = __sm_get_size_impl(map);
 		if (size != map->m_data_used) {
 			map->m_data_used = size;
@@ -6283,7 +6283,12 @@ sm_get_size(sm_t *map)
 		});
 		return (map->m_data_used);
 	}
-	return (map->m_data_used = __sm_get_size_impl(map));
+	/* Fewer used bytes than the header (a fresh sm_wrap): every reader
+	 * takes the uninitialized header slot as the empty map (see
+	 * __sm_get_chunk_count).  Report the empty map's size, and do not
+	 * walk the slot and store a size derived from it, which would make
+	 * the garbage header live. */
+	return (SM_SIZEOF_OVERHEAD);
 }
 
 /**
@@ -11728,7 +11733,14 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 			break;
 		}
 		__sm_chunk_init(&chunk, src + SM_SIZEOF_OVERHEAD);
-		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk)) {
+		/* An RLE chunk whose run ends at or below idx holds only
+		 * members below idx, even when its capacity reaches past
+		 * idx: it stays in `map` whole, like a chunk entirely to the
+		 * left.  Separating it at idx would leave an empty chunk in
+		 * one map or the other. */
+		if (start <= idx && idx - start < __sm_chunk_get_capacity(&chunk) &&
+		    !(__sm_chunk_is_rle(&chunk) &&
+		        idx - start >= __sm_chunk_rle_get_length(&chunk))) {
 			in_middle = true;
 			break;
 		}
@@ -14180,10 +14192,12 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: idxs MUST be sorted ascending. */
+	/* Contract: idxs MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(idxs[q] >= idxs[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {
@@ -14267,10 +14281,12 @@ sm_select_many(const sm_t *map, const uint64_t *ks, uint64_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: ks MUST be sorted ascending. */
+	/* Contract: ks MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(ks[q] >= ks[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {

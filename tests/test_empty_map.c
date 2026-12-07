@@ -208,6 +208,35 @@ CASE(test_cleared_map_is_empty)
     return 0;
 }
 
+/*
+ * sm_get_size on a zero-used map used to walk the uninitialized header
+ * slot and store the size it derived, so the garbage chunk count became
+ * live: after sm_statistics (or sm_serialized_size, sm_serialize, or a
+ * diagnostic assert that calls sm_get_size) the map held members, and
+ * sm_statistics itself walked garbage chunks off the buffer.  Querying
+ * the size must leave the map empty.
+ */
+CASE(test_size_query_keeps_zero_used_map_empty)
+{
+    _Alignas(uint64_t) uint8_t buf[256];
+    sm_stats_t st;
+    memset(buf, 0xAB, sizeof(buf));
+    sm_t *map = sm_wrap(buf, sizeof(buf));
+    EXPECT(map != NULL, "wrap succeeds");
+
+    EXPECT(sm_get_size(map) == 8, "size of a zero-used map is the header");
+    sm_statistics(map, &st);
+    EXPECT(st.chunks_total == 0, "statistics sees no chunks");
+    EXPECT(sm_serialized_size(map) == 24, "serialized size is empty");
+    EXPECT(sm_cardinality(map) == 0, "still no members");
+    EXPECT(sm_is_empty(map), "still empty");
+    EXPECT(!sm_contains(map, 1, NULL), "bit 1 absent");
+    EXPECT(sm_validate(map), "still valid");
+
+    free(map);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /*  Driver                                                            */
 /* ------------------------------------------------------------------ */
@@ -221,6 +250,7 @@ int main(void)
     RUN(test_intersection_with_zero_used_input);
     RUN(test_fresh_map_is_empty);
     RUN(test_cleared_map_is_empty);
+    RUN(test_size_query_keeps_zero_used_map_empty);
     fprintf(stderr, "  %d/%d expectations passed, %d failures\n",
             g_total - g_failures, g_total, g_failures);
     return g_failures == 0 ? 0 : 1;

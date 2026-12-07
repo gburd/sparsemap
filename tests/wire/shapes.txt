@@ -1,0 +1,34 @@
+# Shapes for the cross-language wire corpus (scripts/wire_corpus.sh).
+#
+# One shape per line: a name, then the member ranges as lo:hi (half
+# open, ascending, disjoint, not adjacent).  lo:hi*N+S repeats a range
+# N times, each copy S past the previous one.  A leading ! marks a shape
+# that only writers with O(1) runs can build quickly (C and Zig); the
+# other writers (no-rle, the Rust crate) skip it, and every reader still
+# reads it.  Numbers are decimal.  2^64 - 1 is never a member, so no hi
+# exceeds 18446744073709551615.
+empty
+zero 0:1
+single 42:43
+small-word 0:1 5:6 63:64
+small-scatter 3:4 17:18 88:89 200:201 511:512 900:901 1023:1024
+small-edge 1023:1025
+small-full 0:1024
+dense64 0:64
+window-edges 2047:2049 4095:4096 6144:6145
+run1000 0:1001
+run2048 2048:4096
+run5000 7:5007
+mixed 0:1201 50000:50001 50003:50004 123456:123457
+clusters 0:100 10000:10050 1000000:1000003
+alternating 0:64*32+128
+chunks200 5:6*200+2049
+run-2p31 5:2147483730
+run-2p32 4294967296:8589934592
+!run-2p43 0:8796093022208 8796093024257:8796093024258
+!two-2p42 0:4398046511104 4398046513152:8796093022208
+high 9223372036854775808:9223372036854775809 9223372036854777856:9223372036854777920
+near-max 3:4 18446744073709549567:18446744073709549569 18446744073709551614:18446744073709551615
+top-window 18446744073709549568:18446744073709551615
+top-run 18446744073709541276:18446744073709551615
+run-below-top 18446744073709543425:18446744073709549569 18446744073709551614:18446744073709551615
