@@ -581,9 +581,14 @@ build(rng_t *r, iv_t *o)
 	}
 	/* One map in six is moved by sm_offset by an amount that is not a
 	 * multiple of 2048, which leaves sparse chunks whose trailing
-	 * slots are NONE (reduced capacity). */
+	 * slots are NONE (reduced capacity).  Half of those land the
+	 * minimum below 1024: a chunk-mode map the small-set form could
+	 * also hold, where the demote paths run. */
 	if (!small && o->n > 0 && rnd(r) % 6 == 0) {
-		const int64_t off = (int64_t)(rnd(r) % 6000) - 3000;
+		const int64_t off = rnd(r) % 2 == 0 ?
+		    (int64_t)(rnd(r) % 6000) - 3000 :
+		    -(int64_t)(o->lo[0] % (UINT64_C(1) << 62)) +
+		        (int64_t)(rnd(r) % 1024);
 		iv_t shifted;
 		sm_t *s;
 		if (!iv_shift(&shifted, o, off)) {
