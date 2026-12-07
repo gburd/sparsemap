@@ -84,6 +84,7 @@ typedef struct {
 } ref_t;
 
 static ref_t ref_a; /* the accepted stream */
+static ref_t ref_q; /* a second, writer-built map */
 
 static void
 ref_add(ref_t *r, uint64_t lo, uint64_t len)
@@ -396,6 +397,7 @@ static int cur_mode;
 static const uint8_t *cur_body;
 static size_t cur_n;
 static uint64_t checks;
+static uint64_t rebuilt, paired; /* maps compared with a writer map */
 
 static void
 fail(const char *what, uint64_t at, uint64_t got, uint64_t want)
@@ -802,6 +804,169 @@ check_frozen(sm_t *m, const ref_t *r)
 	sm_frozen_free(f);
 }
 
+/*
+ * A map built by the writer from r's runs with sm_add_range, or NULL
+ * when the runs need more than `budget` bytes.  The top run may end at
+ * 2^64 - 2, so [lo, hi + 1) always fits the half-open range.
+ */
+static sm_t *
+rebuild(const ref_t *r, size_t budget)
+{
+	sm_t *b = sm_create(budget);
+	size_t i;
+
+	if (b == NULL)
+		return (NULL);
+	for (i = 0; i < r->n; i++) {
+		if (!sm_add_range(b, r->runs[i].lo, r->runs[i].hi + 1)) {
+			sm_free(b);
+			return (NULL);
+		}
+	}
+	return (b);
+}
+
+/* Inclusion-exclusion counts of a and q, from the two references. */
+static uint64_t
+ref_inter(const ref_t *a, const ref_t *q)
+{
+	uint64_t n = 0;
+	size_t i = 0, j = 0;
+
+	while (i < a->n && j < q->n) {
+		const run_t x = a->runs[i];
+		const run_t y = q->runs[j];
+		const uint64_t lo = x.lo > y.lo ? x.lo : y.lo;
+		const uint64_t hi = x.hi < y.hi ? x.hi : y.hi;
+		if (lo <= hi)
+			n += hi - lo + 1;
+		if (x.hi < y.hi)
+			i++;
+		else
+			j++;
+	}
+	return (n);
+}
+
+/* A writer-built second map near the accepted one: a few runs and
+ * points around its chunk starts and runs, recorded in ref_q. */
+static sm_t *
+make_other(const ref_t *r)
+{
+	static uint8_t w[HDR + MAX_BODY];
+	sm_t *q = sm_create(MAX_BODY - 64);
+	unsigned i, nops = (unsigned)(1 + rng() % 12);
+	int overlap;
+	size_t n;
+	sm_t *back;
+
+	if (q == NULL)
+		return (NULL);
+	for (i = 0; i < nops; i++) {
+		uint64_t x;
+		const uint64_t len = 1 + rng() % (rng() % 2 ? 70 : 5000);
+		if (r->n > 0 && rng() % 2)
+			x = r->runs[rng() % r->n].lo + rng() % 130 - 65;
+		else if (r->nstarts > 0 && rng() % 2)
+			x = r->starts[rng() % r->nstarts] + rng() % 2048;
+		else
+			x = rng() % 8192;
+		if (x >= SM_IDX_MAX - len)
+			continue;
+		if (rng() % 3 == 0)
+			(void)sm_add(q, x);
+		else
+			(void)sm_add_range(q, x, x + len);
+	}
+	n = sm_serialize(q, w, sizeof(w));
+	back = n == 0 ? NULL : sm_deserialize(w, n);
+	if (back == NULL || !ref_decode(&ref_q, w + HDR, n - HDR, &overlap) ||
+	    overlap || ref_q.full) {
+		fail("writer map does not round-trip", 0, 0, 1);
+		sm_free(back);
+		sm_free(q);
+		return (NULL);
+	}
+	sm_free(back);
+	return (q);
+}
+
+/*
+ * The accepted map against maps the writer built: sm_equals and sm_hash
+ * against a rebuild from the reference runs, the serialize round trip,
+ * and the fused pair counts against a nearby writer-built map.
+ */
+static void
+check_pairs(sm_t *m, const ref_t *r)
+{
+	static uint8_t w[HDR + (1 << 16)];
+	const uint64_t card = ref_card(r);
+	sm_t *b = rebuild(r, 1 << 16);
+	sm_t *q;
+	size_t n;
+
+	if (b != NULL) {
+		rebuilt++;
+		EXPECT("equals rebuild", 0, sm_equals(m, b), 1);
+		EXPECT("equals rebuild rev", 0, sm_equals(b, m), 1);
+		EXPECT("hash rebuild", 0, sm_hash(m), sm_hash(b));
+		EXPECT("compare rebuild", 0, (uint64_t)sm_compare(m, b), 0);
+		EXPECT("is_subset rebuild", 0, sm_is_subset(m, b), 1);
+		EXPECT("is_subset rebuild rev", 0, sm_is_subset(b, m), 1);
+		EXPECT("subset_compare rebuild", 0, sm_subset_compare(m, b),
+		    SM_REL_EQUAL);
+		EXPECT("intersection_cardinality rebuild", 0,
+		    sm_intersection_cardinality(m, b), card);
+		EXPECT("union_cardinality rebuild", 0,
+		    sm_union_cardinality(m, b), card);
+		EXPECT("difference_cardinality rebuild", 0,
+		    sm_difference_cardinality(m, b), 0);
+		EXPECT("xor_cardinality rebuild", 0, sm_xor_cardinality(m, b),
+		    0);
+		sm_free(b);
+	}
+	EXPECT("is_empty", 0, sm_is_empty(m), card == 0);
+	EXPECT("membership", 0, sm_membership(m),
+	    card == 0 ? SM_EMPTY : card == 1 ? SM_SINGLETON : SM_MULTIPLE);
+	EXPECT("singleton_member", 0, sm_singleton_member(m),
+	    card == 1 ? r->runs[0].lo : SM_IDX_MAX);
+	n = sm_serialize(m, w, sizeof(w));
+	if (n > 0) {
+		sm_t *back = sm_deserialize(w, n);
+		EXPECT("serialize round trip", 0,
+		    back != NULL && sm_equals(back, m), 1);
+		sm_free(back);
+	}
+
+	q = make_other(r);
+	if (q != NULL) {
+		const uint64_t qc = ref_card(&ref_q);
+		const uint64_t in = ref_inter(r, &ref_q);
+		const uint64_t uni = card + qc - in;
+		paired++;
+		EXPECT("intersection_cardinality", 0,
+		    sm_intersection_cardinality(m, q), in);
+		EXPECT("union_cardinality", 0, sm_union_cardinality(m, q),
+		    card + qc - in);
+		EXPECT("difference_cardinality", 0,
+		    sm_difference_cardinality(m, q), card - in);
+		EXPECT("difference_cardinality rev", 0,
+		    sm_difference_cardinality(q, m), qc - in);
+		EXPECT("xor_cardinality", 0, sm_xor_cardinality(m, q),
+		    card + qc - 2 * in);
+		EXPECT("overlap", 0, sm_overlap(m, q), in > 0);
+		EXPECT("is_subset", 0, sm_is_subset(m, q), in == card);
+		EXPECT("is_subset rev", 0, sm_is_subset(q, m), in == qc);
+		EXPECT("nonempty_difference", 0, sm_nonempty_difference(m, q),
+		    in < card);
+		EXPECT("jaccard_index", 0,
+		    sm_jaccard_index(m, q) ==
+		        (uni == 0 ? 0.0 : (double)in / (double)uni),
+		    1);
+		sm_free(q);
+	}
+}
+
 static void
 check_readers(sm_t *m, const ref_t *r)
 {
@@ -812,6 +977,7 @@ check_readers(sm_t *m, const ref_t *r)
 	check_walks(m, r);
 	check_locator(m, r);
 	check_frozen(m, r);
+	check_pairs(m, r);
 }
 
 /* ------------------------------------------------------------------
@@ -1103,10 +1269,11 @@ main(void)
 	printf("test_reader_agree: generated %" PRIu64 "/%" PRIu64 "/%" PRIu64
 	       "/%" PRIu64 " accepted %" PRIu64 "/%" PRIu64 "/%" PRIu64
 	       "/%" PRIu64 " (chunks, chunks, small, flip), %" PRIu64
-	       " checks, %" PRIu64 " MIXED 0/~0 bodies seen\n",
+	       " checks, %" PRIu64 " MIXED 0/~0 bodies seen, %" PRIu64
+	       " rebuilt, %" PRIu64 " paired\n",
 	    generated[0], generated[1], generated[2], generated[3],
 	    accepted[0], accepted[1], accepted[2], accepted[3], checks,
-	    degenerate);
+	    degenerate, rebuilt, paired);
 	if (failures) {
 		fprintf(stderr, "test_reader_agree: %d failures\n", failures);
 		return (1);
