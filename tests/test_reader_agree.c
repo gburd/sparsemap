@@ -18,8 +18,8 @@
  * Shapes the writers never produce are rewritten by the decode entry
  * points, so they are accepted and checked like any other body.
  *
- * SM_FUZZ_STEPS sets the number of generated bodies (default 20000,
- * about five seconds) and SM_FUZZ_SEED the seed.
+ * SM_FUZZ_STEPS sets the number of generated bodies (default 8000,
+ * about ten seconds at -O2) and SM_FUZZ_SEED the seed.
  */
 #include <inttypes.h>
 #include <stdint.h>
@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#define SM_EXPOSE_STRUCT 1
 #include "sm.h"
 
 #define HDR        16    /* wire header bytes */
@@ -88,6 +89,7 @@ typedef struct {
 } ref_t;
 
 static ref_t ref_a; /* the accepted stream */
+
 static ref_t ref_q; /* a second, writer-built map */
 
 static void
@@ -429,6 +431,135 @@ fail(const char *what, uint64_t at, uint64_t got, uint64_t want)
 		if (g_ != w_)                                             \
 			fail((what), (at), g_, w_);                       \
 	} while (0)
+
+/*
+ * Canonicalize body b (n bytes) the way the loaders must: drop empty
+ * chunks, turn MIXED 0/~0 into flags and NONE below data into ZEROS,
+ * give an RLE capacity that is not a positive multiple of 2048 up to
+ * 0x7FFFF800 the capacity roundup(length, 2048), and split a longer
+ * run.  Writes the result to out and returns its length, or 0 when the
+ * body does not parse or a chunk's run exceeds its capacity.  This is
+ * an independent model of __sm_canonicalize for the test below.
+ */
+static size_t
+model_canon(const uint8_t *b, size_t n, uint8_t *out)
+{
+	uint64_t count, c, kept = 0;
+	size_t off = 8, o = 8;
+
+	if (n < 8)
+		return (0);
+	count = get(b);
+	if ((count >> 63) != 0)
+		return (0);
+	for (c = 0; c < count; c++) {
+		uint64_t st, d;
+		unsigned s;
+		if (n - off < 16)
+			return (0);
+		st = get(b + off);
+		d = get(b + off + 8);
+		off += 16;
+		if ((d >> 62) == 1) {
+			const uint64_t max = UINT64_C(0x7FFFF800);
+			uint64_t len = d & UINT64_C(0x7fffffff);
+			const uint64_t cap = (d >> 31) & UINT64_C(0x7fffffff);
+			const int keep = len <= max && cap > 0 &&
+			    cap % 2048 == 0 && cap <= max;
+			if (len > cap)
+				return (0);
+			if (len == 0)
+				continue;
+			/* A capacity of the writers' form is kept; any other
+			 * becomes roundup(len, 2048).  A run longer than max
+			 * splits into max-bit pieces. */
+			while (len > 0) {
+				const uint64_t piece = len < max ? len : max;
+				const uint64_t k = keep ? cap :
+				    (piece + 2047) / 2048 * 2048;
+				put(out + o, st);
+				put(out + o + 8, UINT64_C(0x4000000000000000) |
+				        (k << 31) | piece);
+				o += 16;
+				kept++;
+				st += piece;
+				len -= piece;
+			}
+			continue;
+		}
+		{
+			uint64_t nd = d, words[32];
+			unsigned nw = 0, top = 0, k;
+			for (s = 0; s < 32; s++) {
+				if (((d >> (2 * s)) & 3) == 2) {
+					uint64_t w;
+					if (n - off < 8)
+						return (0);
+					w = get(b + off);
+					off += 8;
+					if (w == 0 || w == UINT64_MAX)
+						nd = (nd & ~(UINT64_C(3) << (2 * s))) |
+						    ((w == 0 ? UINT64_C(0) : UINT64_C(3))
+						        << (2 * s));
+					else
+						words[nw++] = w;
+				}
+			}
+			for (s = 0; s < 32; s++)
+				if (((nd >> (2 * s)) & 2) != 0)
+					top = s + 1;
+			if (top == 0)
+				continue;
+			for (s = 0; s < top; s++)
+				if (((nd >> (2 * s)) & 3) == 1)
+					nd &= ~(UINT64_C(3) << (2 * s));
+			put(out + o, st);
+			put(out + o + 8, nd);
+			o += 16;
+			for (k = 0; k < nw; k++, o += 8)
+				put(out + o, words[k]);
+			kept++;
+		}
+	}
+	if (off != n)
+		return (0);
+	put(out, kept);
+	return (o);
+}
+
+/*
+ * A body sm_deserialize refused must be one whose canonical form it
+ * refuses too: the loaders may not refuse a legacy shape they rewrite.
+ * When the model says the canonical form loads, the body must load,
+ * with the canonical form's bytes.
+ */
+static uint64_t legacy_loaded;
+
+static void
+check_legacy(sm_t *m, const uint8_t *body, size_t n)
+{
+	static uint8_t c[HDR + 2 * MAX_BODY];
+	const size_t cn = model_canon(body, n, c + HDR);
+	sm_t *cm;
+
+	if (cn == 0 || cn > 2 * MAX_BODY)
+		return;
+	memcpy(c, body - HDR, HDR);
+	cm = sm_deserialize(c, HDR + cn);
+	if (cm == NULL) {
+		/* The canonical form itself is invalid (overlap, wrap, ...). */
+		return;
+	}
+	legacy_loaded += (m != NULL &&
+	    (cn != n || memcmp(c + HDR, body, n) != 0));
+	EXPECT("loader refused a legacy shape it rewrites", 0, m != NULL, 1);
+	if (m != NULL)
+		EXPECT("loader's canonical form", 0,
+		    sm_get_size(m) == cn &&
+		        memcmp(sm_get_data(m), c + HDR, cn) == 0,
+		    1);
+	sm_free(cm);
+}
 
 /* ------------------------------------------------------------------
  * The readers under test
@@ -809,25 +940,44 @@ check_frozen(sm_t *m, const ref_t *r)
 }
 
 /*
- * A map built by the writer from r's runs with sm_add_range, or NULL
- * when the runs need more than `budget` bytes.  The top run may end at
- * 2^64 - 2, so [lo, hi + 1) always fits the half-open range.
+ * A map built by the writer from runs [lo, hi) of r: sm_add_range for a
+ * few runs, then sm_union of the two halves, so the cost stays
+ * O(runs log runs) where one sm_add_range per run (each re-emits the
+ * map) was quadratic.  NULL on allocation failure or when a leaf needs
+ * more than `budget` bytes.  The top run may end at 2^64 - 2, so
+ * [lo, hi + 1) always fits the half-open range.
  */
+static sm_t *
+rebuild_span(const ref_t *r, size_t lo, size_t hi, size_t budget)
+{
+	sm_t *a, *b, *u;
+	size_t i;
+
+	if (hi - lo <= 16) {
+		a = sm_create(budget);
+		for (i = lo; a != NULL && i < hi; i++) {
+			if (!sm_add_range(a, r->runs[i].lo,
+			        r->runs[i].hi + 1)) {
+				sm_free(a);
+				a = NULL;
+			}
+		}
+		return (a);
+	}
+	a = rebuild_span(r, lo, lo + (hi - lo) / 2, budget);
+	b = rebuild_span(r, lo + (hi - lo) / 2, hi, budget);
+	u = a != NULL && b != NULL ? sm_union(a, b) : NULL;
+	sm_free(a);
+	sm_free(b);
+	return (u);
+}
+
 static sm_t *
 rebuild(const ref_t *r, size_t budget)
 {
-	sm_t *b = sm_create(budget);
-	size_t i;
-
-	if (b == NULL)
-		return (NULL);
-	for (i = 0; i < r->n; i++) {
-		if (!sm_add_range(b, r->runs[i].lo, r->runs[i].hi + 1)) {
-			sm_free(b);
-			return (NULL);
-		}
-	}
-	return (b);
+	if (r->n == 0)
+		return (sm_create(budget));
+	return (rebuild_span(r, 0, r->n, budget));
 }
 
 /* Inclusion-exclusion counts of a and q, from the two references. */
@@ -1473,13 +1623,84 @@ check_open_copy(sm_t *m, const uint8_t *body, size_t n)
 	sm_free(oc);
 }
 
+/*
+ * The loaders hand back the canonical form: it validates, its bytes
+ * load again unchanged through every entry point (canonicalization is
+ * idempotent), and in memory it holds none of the shapes the loaders
+ * rewrite (MIXED 0/~0, NONE below data, an RLE capacity that is not a
+ * multiple of 2048 up to 0x7FFFF800).
+ */
+static void
+check_canonical(sm_t *m)
+{
+	static uint8_t w1[HDR + 2 * MAX_BODY], raw[2 * MAX_BODY + 64];
+	const uint8_t *d = sm_get_data(m);
+	const size_t used = sm_get_size(m);
+	uint64_t count, c;
+	size_t n, off = 8;
+	sm_t *again, *oc, o;
+
+	EXPECT("loaded map validates", 0, sm_validate(m), 1);
+	count = get(d);
+	for (c = 0; (count >> 63) == 0 && c < count && off + 16 <= used; c++) {
+		const uint64_t desc = get(d + off + 8);
+		unsigned s, bad = 0, seen_data = 0;
+		off += 16;
+		if ((desc >> 62) == 1) {
+			const uint64_t k = (desc >> 31) & UINT64_C(0x7fffffff);
+			EXPECT("canonical RLE capacity", c,
+			    k > 0 && k % 2048 == 0 && k <= UINT64_C(0x7FFFF800),
+			    1);
+			continue;
+		}
+		for (s = 32; s-- > 0;) {
+			const unsigned f = (unsigned)(desc >> (2 * s)) & 3u;
+			if (f & 2)
+				seen_data = 1;
+			else if (f == 1 && seen_data)
+				bad = 1;
+		}
+		for (s = 0; s < 32; s++) {
+			if (((desc >> (2 * s)) & 3) == 2) {
+				const uint64_t pw = get(d + off);
+				off += 8;
+				if (pw == 0 || pw == UINT64_MAX)
+					bad = 1;
+			}
+		}
+		EXPECT("canonical sparse chunk", c, bad, 0);
+	}
+	n = sm_serialize(m, w1, sizeof(w1));
+	if (n == 0)
+		return;
+	again = sm_deserialize(w1, n);
+	EXPECT("canonical bytes load unchanged", 0,
+	    again != NULL && sm_get_size(again) == n - HDR &&
+	        memcmp(sm_get_data(again), w1 + HDR, n - HDR) == 0,
+	    1);
+	sm_free(again);
+	oc = sm_open_copy(w1 + HDR, n - HDR, 0);
+	EXPECT("canonical bytes open_copy unchanged", 0,
+	    oc != NULL && sm_get_size(oc) == n - HDR &&
+	        memcmp(sm_get_data(oc), w1 + HDR, n - HDR) == 0,
+	    1);
+	sm_free(oc);
+	memcpy(raw, w1 + HDR, n - HDR);
+	memset(&o, 0, sizeof(o));
+	sm_open(&o, raw, n - HDR);
+	EXPECT("canonical bytes open in place unchanged", 0,
+	    sm_get_size(&o) == n - HDR &&
+	        memcmp(raw, w1 + HDR, n - HDR) == 0 && sm_equals(&o, m),
+	    1);
+}
+
 int
 main(void)
 {
 	static uint8_t wire[HDR + MAX_BODY];
 	static uint64_t accepted[4], generated[4];
 	uint64_t degenerate = 0;
-	uint64_t steps = 20000;
+	uint64_t steps = 8000;
 	const char *e;
 	sm_t *empty;
 	uint64_t step;
@@ -1527,9 +1748,11 @@ main(void)
 		 * load, so the readers below see the canonical form. */
 		if (parsed && ref_a.degen)
 			degenerate++;
+		check_legacy(m, body, n);
 		if (m == NULL)
 			continue;
 		accepted[cur_mode]++;
+		check_canonical(m);
 		if (!parsed || overlap || ref_a.wrapped || ref_a.full) {
 			fail("accepted a body the reference rejects", 0,
 			    (uint64_t)parsed, 1);
@@ -1543,10 +1766,11 @@ main(void)
 	       "/%" PRIu64 " accepted %" PRIu64 "/%" PRIu64 "/%" PRIu64
 	       "/%" PRIu64 " (chunks, chunks, small, flip), %" PRIu64
 	       " checks, %" PRIu64 " MIXED 0/~0 bodies seen, %" PRIu64
-	       " rebuilt, %" PRIu64 " paired\n",
+	       " rebuilt, %" PRIu64 " paired, %" PRIu64 " legacy bodies"
+	       " rewritten\n",
 	    generated[0], generated[1], generated[2], generated[3],
 	    accepted[0], accepted[1], accepted[2], accepted[3], checks,
-	    degenerate, rebuilt, paired);
+	    degenerate, rebuilt, paired, legacy_loaded);
 	if (failures) {
 		fprintf(stderr, "test_reader_agree: %d failures\n", failures);
 		return (1);
