@@ -184,6 +184,31 @@ iv_flip(iv_t *v, uint64_t lo, uint64_t hi)
 }
 
 /*
+ * *out := v shifted by off, members below 0 dropped.  Returns false
+ * (out unspecified) when a member would reach SM_IDX_MAX: sm_offset's
+ * ERANGE case.
+ */
+static bool
+iv_shift(iv_t *out, const iv_t *v, int64_t off)
+{
+	size_t i;
+	memset(out, 0, sizeof(*out));
+	for (i = 0; i < v->n; i++) {
+		const uint64_t lo = v->lo[i], hi = v->hi[i];
+		if (off >= 0) {
+			if (hi - 1 >= SM_IDX_MAX - (uint64_t)off)
+				return (false);
+			iv_push(out, lo + (uint64_t)off, hi + (uint64_t)off);
+		} else {
+			const uint64_t d = (uint64_t)(-(off + 1)) + 1;
+			if (hi > d)
+				iv_push(out, lo > d ? lo - d : 0, hi - d);
+		}
+	}
+	return (true);
+}
+
+/*
  * True when the map holds exactly the oracle's members: it validates,
  * its cardinality, minimum and maximum agree, every interval is fully
  * set (rank), and the positions just outside each interval are clear.
@@ -230,13 +255,25 @@ enum {
 	OP_INTERSECTION_INPLACE,
 	OP_DIFFERENCE_INPLACE,
 	OP_XOR_INPLACE,
+	OP_POP,
+	OP_ADD_MANY,
+	OP_ADD_MANY_GROW,
+	OP_ADD_GROW,
+	OP_ADD_GROW_CURSOR,
+	OP_SPLIT,
+	OP_OFFSET,
+	OP_SET_DATA_SIZE,
+	OP_SHRINK_TO_FIT,
 	NOPS
 };
 
 static const char *const op_names[NOPS] = { "sm_add", "sm_remove",
 	"sm_assign", "sm_add_range", "sm_remove_range", "sm_flip_range",
 	"sm_union_inplace", "sm_intersection_inplace",
-	"sm_difference_inplace", "sm_xor_inplace" };
+	"sm_difference_inplace", "sm_xor_inplace", "sm_pop_first/last",
+	"sm_add_many", "sm_add_many_grow", "sm_add_grow",
+	"sm_add_grow_cursor", "sm_split", "sm_offset", "sm_set_data_size",
+	"sm_shrink_to_fit" };
 
 /*
  * Allocation-failure injection.  The fuzzer installs these hooks with
@@ -300,6 +337,7 @@ typedef struct {
 	uint64_t step;   /* step number */
 	sm_t *m;         /* the map under test */
 	uint8_t *buf;    /* caller buffer when wrapped, else NULL */
+	uint8_t *buf2;   /* a second caller buffer (sm_set_data_size) */
 	size_t spare;    /* capacity requested past the used size */
 	iv_t o;          /* oracle for the map before the op */
 	uint8_t *snap;   /* the used bytes before the op */
@@ -342,6 +380,14 @@ violation(const step_t *st, const char *why)
 	dump_bytes("after", st->m->m_data, st->m->m_data_used);
 }
 
+/* True when the map's used size and bytes equal the snapshot. */
+static bool
+bytes_unchanged(const step_t *st)
+{
+	return (st->m->m_data_used == st->snap_used &&
+	    memcmp(st->m->m_data, st->snap, st->snap_used) == 0);
+}
+
 /* The call succeeded: the map must equal the oracle after the op. */
 static void
 judge_ok(const step_t *st, const iv_t *after)
@@ -375,8 +421,7 @@ judge_failed(const step_t *st, bool failed, int err, int want)
 		violation(st, "failed with the wrong errno");
 		return;
 	}
-	if (st->m->m_data_used != st->snap_used ||
-	    memcmp(st->m->m_data, st->snap, st->snap_used) != 0) {
+	if (!bytes_unchanged(st)) {
 		violation(st, "failed but changed the used bytes");
 		return;
 	}
@@ -494,6 +539,15 @@ build(rng_t *r, iv_t *o)
 	int p;
 	if (m == NULL)
 		fatal("sm_create failed");
+	/* One map in twelve has a single member: the edge case of the
+	 * median split, pop and the small-set transitions. */
+	if (rnd(r) % 12 == 0) {
+		const uint64_t x = pick_base(r, small, o);
+		if (sm_add(m, x) != x)
+			fatal("sm_add failed while building");
+		iv_add(o, x, x + 1);
+		return (m);
+	}
 	for (p = 0; p < pieces; p++) {
 		const uint64_t base = pick_base(r, small, o);
 		uint64_t len = pick_len(r, small);
@@ -524,6 +578,30 @@ build(rng_t *r, iv_t *o)
 			iv_del(o, base, base + len);
 			break;
 		}
+	}
+	/* One map in six is moved by sm_offset by an amount that is not a
+	 * multiple of 2048, which leaves sparse chunks whose trailing
+	 * slots are NONE (reduced capacity). */
+	if (!small && o->n > 0 && rnd(r) % 6 == 0) {
+		const int64_t off = (int64_t)(rnd(r) % 6000) - 3000;
+		iv_t shifted;
+		sm_t *s;
+		if (!iv_shift(&shifted, o, off)) {
+			iv_free(&shifted);
+			return (m);
+		}
+		s = sm_offset(m, (ssize_t)off);
+		if (s == NULL && shifted.n > 0)
+			fatal("sm_offset failed while building");
+		if (s == NULL)
+			s = sm_create(1 << 16);
+		else
+			s = sm_set_data_size(s, NULL, sm_get_size(s) + (1 << 16));
+		if (s == NULL)
+			fatal("could not resize the shifted map");
+		sm_free(m);
+		m = s;
+		iv_swap(o, &shifted);
 	}
 	return (m);
 }
@@ -591,6 +669,7 @@ op_point(rng_t *r, step_t *st)
 	else
 		snprintf(st->what, sizeof(st->what), "%s(%" PRIu64 ")",
 		    value ? "sm_add" : "sm_remove", idx);
+	arm(st->fail_at);
 	errno = 0;
 	if (which == 2)
 		rc = sm_assign(st->m, idx, value);
@@ -646,6 +725,7 @@ op_range(rng_t *r, step_t *st)
 		    lo + rnd(r) % (UINT64_C(1) << 36) : UINT64_MAX;
 	snprintf(st->what, sizeof(st->what), "%s(%" PRIu64 ", %" PRIu64 ")",
 	    names[kind], lo, hi);
+	arm(st->fail_at);
 	errno = 0;
 	if (kind == 0)
 		ok = sm_add_range(st->m, lo, hi);
@@ -735,6 +815,364 @@ op_inplace(rng_t *r, step_t *st)
 }
 
 /*
+ * sm_pop_first and sm_pop_last: the member removed, or SM_IDX_MAX for an
+ * empty map.  Removing the end of an RLE run can need a new chunk, so a
+ * full buffer gives SM_IDX_MAX with ENOSPC and the map unchanged.
+ */
+static void
+op_pop(rng_t *r, step_t *st)
+{
+	const bool first = rnd(r) % 2 == 0;
+	uint64_t rc, want;
+	int err;
+	st->op = OP_POP;
+	snprintf(st->what, sizeof(st->what), "%s",
+	    first ? "sm_pop_first" : "sm_pop_last");
+	arm(st->fail_at);
+	errno = 0;
+	rc = first ? sm_pop_first(st->m) : sm_pop_last(st->m);
+	err = errno;
+	disarm();
+	if (st->o.n == 0) {
+		if (rc != SM_IDX_MAX || !bytes_unchanged(st))
+			violation(st, "popped from an empty map");
+		else
+			n_failed[st->op]++;
+		return;
+	}
+	want = first ? st->o.lo[0] : st->o.hi[st->o.n - 1] - 1;
+	if (rc == want)
+		judge_ok_range(st, 1, want, want + 1);
+	else
+		judge_failed(st, rc == SM_IDX_MAX, err, ENOSPC);
+}
+
+/*
+ * sm_add_many and sm_add_many_grow.  The fixed-buffer form fails with
+ * ENOSPC (map unchanged) when the result does not fit; the growing form
+ * relocates instead and fails only when an allocation does.  Either
+ * rejects an input holding SM_IDX_MAX whole with EINVAL.
+ */
+static void
+op_add_many(rng_t *r, step_t *st)
+{
+	const bool grow = rnd(r) % 2 == 0;
+	const size_t n = (size_t)(rnd(r) % 5 == 0 ? rnd(r) % 3 :
+	    rnd(r) % 200);
+	uint64_t *arr = malloc((n + 1) * sizeof(*arr));
+	bool has_max = false;
+	bool ok;
+	int err;
+	size_t i;
+	iv_t after;
+	if (arr == NULL)
+		fatal("out of memory");
+	for (i = 0; i < n; i++) {
+		/* Clustered around one base so runs form, sometimes not. */
+		arr[i] = i > 0 && rnd(r) % 3 != 0 ?
+		    arr[i - 1] + 1 + rnd(r) % 3 : pick_idx(r, &st->o);
+		if (arr[i] == SM_IDX_MAX && rnd(r) % 4 != 0)
+			arr[i]--;
+		has_max = has_max || arr[i] == SM_IDX_MAX;
+	}
+	st->op = grow ? OP_ADD_MANY_GROW : OP_ADD_MANY;
+	snprintf(st->what, sizeof(st->what), "%s(%zu members, first %"
+	    PRIu64 ")", op_names[st->op], n, n > 0 ? arr[0] : 0);
+	arm(st->fail_at);
+	errno = 0;
+	ok = grow ? sm_add_many_grow(&st->m, arr, n) :
+	    sm_add_many(st->m, arr, n);
+	err = errno;
+	disarm();
+	iv_copy(&after, &st->o);
+	for (i = 0; i < n; i++)
+		iv_add(&after, arr[i], arr[i] + 1);
+	if (has_max)
+		judge_failed(st, !ok, err, EINVAL);
+	else if (ok)
+		judge_ok(st, &after);
+	else
+		judge_failed(st, true, err, grow ? 0 : ENOSPC);
+	iv_free(&after);
+	free(arr);
+}
+
+/*
+ * sm_add_grow and sm_add_grow_cursor: idx on success (growing the buffer
+ * as needed), SM_IDX_MAX when the grow allocation fails (map unchanged)
+ * or with EINVAL for idx SM_IDX_MAX.  The cursor is fresh or warmed by a
+ * lookup at or below idx, as an ascending build would leave it.
+ */
+static void
+op_add_grow(rng_t *r, step_t *st)
+{
+	const bool use_cur = rnd(r) % 2 == 0;
+	const uint64_t idx = pick_idx(r, &st->o);
+	sm_cursor_t cur = SM_CURSOR_INIT;
+	uint64_t rc;
+	int err;
+	st->op = use_cur ? OP_ADD_GROW_CURSOR : OP_ADD_GROW;
+	if (use_cur && rnd(r) % 2 == 0 && idx != SM_IDX_MAX)
+		(void)sm_contains(st->m, idx - (idx > 0 ? rnd(r) % idx : 0) %
+		    5000, &cur);
+	snprintf(st->what, sizeof(st->what), "%s(%" PRIu64 ")",
+	    op_names[st->op], idx);
+	arm(st->fail_at);
+	errno = 0;
+	rc = use_cur ? sm_add_grow_cursor(&st->m, idx, &cur) :
+	    sm_add_grow(&st->m, idx);
+	err = errno;
+	disarm();
+	if (idx == SM_IDX_MAX)
+		judge_failed(st, rc == SM_IDX_MAX, err, EINVAL);
+	else if (rc == idx)
+		judge_ok_range(st, 0, idx, idx + 1);
+	else
+		judge_failed(st, rc == SM_IDX_MAX, err, 0);
+}
+
+/* *out := the members of *v in [lo, hi). */
+static void
+iv_keep(iv_t *out, const iv_t *v, uint64_t lo, uint64_t hi)
+{
+	iv_copy(out, v);
+	iv_del(out, 0, lo);
+	iv_del(out, hi, UINT64_MAX);
+}
+
+/* The member of rank k (0-based) of *v; k must be below its size. */
+static uint64_t
+iv_select(const iv_t *v, uint64_t k)
+{
+	size_t i;
+	for (i = 0; i < v->n; i++) {
+		const uint64_t len = v->hi[i] - v->lo[i];
+		if (k < len)
+			return (v->lo[i] + k);
+		k -= len;
+	}
+	fatal("iv_select past the end");
+	return (0);
+}
+
+static uint64_t
+iv_card(const iv_t *v)
+{
+	uint64_t total = 0;
+	size_t i;
+	for (i = 0; i < v->n; i++)
+		total += v->hi[i] - v->lo[i];
+	return (total);
+}
+
+/*
+ * sm_split into an empty destination of a random tight size, at a
+ * random index or (SM_IDX_MAX) at the median.  Success returns the split
+ * point with the source holding the members below it and the
+ * destination the rest; ENOSPC (or ENOMEM for its own snapshot) leaves
+ * both maps unchanged.  A median split of fewer than two members has no
+ * split point and must change nothing.
+ */
+static void
+op_split(rng_t *r, step_t *st)
+{
+	static const size_t ocaps[] = { 8, 16, 24, 32, 48, 64, 96, 128, 256,
+		1024, 1 << 16 };
+	const size_t ocap = ocaps[rnd(r) % (sizeof(ocaps) / sizeof(ocaps[0]))];
+	const uint64_t card = iv_card(&st->o);
+	uint64_t idx = rnd(r) % 4 == 0 ? SM_IDX_MAX : pick_idx(r, &st->o);
+	uint8_t *obuf = NULL;
+	sm_t *other;
+	uint8_t osnap[16];
+	size_t oused;
+	uint64_t rc;
+	int err;
+	st->op = OP_SPLIT;
+	if (rnd(r) % 3 == 0) {
+		obuf = malloc(ocap + 8);
+		if (obuf == NULL)
+			fatal("out of memory");
+		memset(obuf, 0x5A, ocap + 8);
+		other = sm_wrap(obuf, ocap);
+		if (other != NULL)
+			sm_clear(other);
+	} else {
+		other = sm_create(ocap);
+	}
+	if (other == NULL)
+		fatal("could not create the destination");
+	if (rnd(r) % 4 == 0 && sm_add(other, 5) == 5)
+		(void)sm_remove(other, 5); /* an empty small-set map */
+	/* An empty destination is at most a header word. */
+	oused = other->m_data_used;
+	if (oused > sizeof(osnap))
+		fatal("the destination is not empty");
+	memcpy(osnap, other->m_data, oused);
+	snprintf(st->what, sizeof(st->what), "sm_split(%" PRIu64
+	    ", other cap %zu%s)", idx, ocap, obuf ? " wrapped" : "");
+	arm(st->fail_at);
+	errno = 0;
+	rc = sm_split(st->m, idx, other);
+	err = errno;
+	disarm();
+	if (idx == SM_IDX_MAX && card < 2) {
+		if (rc != SM_IDX_MAX || !bytes_unchanged(st) ||
+		    sm_cardinality(other) != 0)
+			violation(st, "median split of < 2 members changed a map");
+		else
+			n_failed[st->op]++;
+	} else if (rc != SM_IDX_MAX) {
+		const uint64_t at = idx == SM_IDX_MAX ?
+		    iv_select(&st->o, card / 2) : idx;
+		iv_t left, right;
+		iv_keep(&left, &st->o, 0, at);
+		iv_keep(&right, &st->o, at, UINT64_MAX);
+		if (rc != at)
+			violation(st, "split at the wrong index");
+		else if (!matches(other, &right))
+			violation(st, "split: the destination differs");
+		else
+			judge_ok(st, &left);
+		iv_free(&left);
+		iv_free(&right);
+	} else if (other->m_data_used != oused ||
+	    memcmp(other->m_data, osnap, oused) != 0) {
+		violation(st, "split failed but changed the destination");
+	} else {
+		judge_failed(st, true, err, ENOSPC);
+	}
+	sm_free(other);
+	free(obuf);
+}
+
+/*
+ * sm_offset: a new map with every member moved by the offset, members
+ * shifted below 0 dropped; NULL when nothing is left, with ERANGE when
+ * the top member would reach SM_IDX_MAX, or on allocation failure.  The
+ * source is const and must never change.
+ */
+static void
+op_offset(rng_t *r, step_t *st)
+{
+	const uint64_t max = st->o.n ? st->o.hi[st->o.n - 1] - 1 : 0;
+	int64_t off;
+	sm_t *res;
+	int err;
+	iv_t after;
+	bool erange;
+	st->op = OP_OFFSET;
+	switch (rnd(r) % 5) {
+	case 0:
+		off = (int64_t)(rnd(r) % 10000) - 5000;
+		break;
+	case 1:
+		off = 2048 * ((int64_t)(rnd(r) % 9) - 4) +
+		    (int64_t)(rnd(r) % 5) - 2;
+		break;
+	case 2:
+		/* Toward the top of the universe: ERANGE or just short. */
+		off = (int64_t)((SM_IDX_MAX - 1 - max) % (UINT64_C(1) << 62)) -
+		    (int64_t)(rnd(r) % 3) + 1;
+		break;
+	case 3:
+		off = -(int64_t)(max % (UINT64_C(1) << 62)) -
+		    (int64_t)(rnd(r) % 3) + 1;
+		break;
+	default:
+		off = (int64_t)(rnd(r) >> 1) * (rnd(r) % 2 ? 1 : -1);
+		break;
+	}
+	snprintf(st->what, sizeof(st->what), "sm_offset(%" PRId64 ")", off);
+	erange = !iv_shift(&after, &st->o, off);
+	arm(st->fail_at);
+	errno = 0;
+	res = sm_offset(st->m, (ssize_t)off);
+	err = errno;
+	disarm();
+	if (!bytes_unchanged(st)) {
+		violation(st, "sm_offset changed its source");
+	} else if (res != NULL) {
+		if (erange)
+			violation(st, "succeeded past the top of the universe");
+		else if (!matches(res, &after))
+			violation(st, "the shifted map differs from the oracle");
+		else
+			n_ok[st->op]++;
+	} else if (erange) {
+		if (err != ERANGE && !injected)
+			violation(st, "ERANGE expected");
+		else
+			n_failed[st->op]++;
+	} else if (after.n > 0 && !injected) {
+		violation(st, "returned NULL for a non-empty result");
+	} else {
+		n_failed[st->op]++;
+	}
+	sm_free(res);
+	iv_free(&after);
+}
+
+/*
+ * sm_set_data_size and sm_shrink_to_fit.  A library resize to at least
+ * the used size returns the (possibly relocated) map with the same
+ * bytes, or NULL on allocation failure with the map untouched.  A
+ * caller-supplied buffer holding a copy of the used bytes re-points the
+ * map at it.  sm_shrink_to_fit leaves a wrapped map as it is.
+ */
+static void
+op_resize(rng_t *r, step_t *st)
+{
+	const size_t used = st->m->m_data_used;
+	const int kind = (int)(rnd(r) % 3);
+	size_t size;
+	sm_t *res;
+	switch (rnd(r) % 3) {
+	case 0:
+		size = used + (size_t)(rnd(r) % 16);
+		break;
+	case 1:
+		size = used + (size_t)(rnd(r) % 4096);
+		break;
+	default:
+		size = sm_get_capacity(st->m) * 2 + 8;
+		break;
+	}
+	st->op = kind == 2 ? OP_SHRINK_TO_FIT : OP_SET_DATA_SIZE;
+	if (kind == 1) {
+		st->buf2 = malloc(size + 8);
+		if (st->buf2 == NULL)
+			fatal("out of memory");
+		memset(st->buf2, 0x3C, size + 8);
+		memcpy(st->buf2, st->m->m_data, used);
+	}
+	snprintf(st->what, sizeof(st->what), "%s(%zu%s)",
+	    op_names[st->op], kind == 2 ? 0 : size,
+	    kind == 1 ? ", caller buffer" : "");
+	arm(st->fail_at);
+	errno = 0;
+	if (kind == 2)
+		res = sm_shrink_to_fit(st->m);
+	else
+		res = sm_set_data_size(st->m, kind == 1 ? st->buf2 : NULL,
+		    size);
+	disarm();
+	if (res == NULL) {
+		if (!injected)
+			violation(st, "resize failed with no allocation failure");
+		else if (!bytes_unchanged(st) || !matches(st->m, &st->o))
+			violation(st, "resize failed but changed the map");
+		else
+			n_failed[st->op]++;
+		return;
+	}
+	st->m = res;
+	if (!bytes_unchanged(st) || sm_get_capacity(st->m) < used)
+		violation(st, "resize changed the used bytes");
+	else
+		judge_ok(st, &st->o);
+}
+
+/*
  * One step: shape, tighten, snapshot, one op, judge.  With fail_at > 0
  * the op runs with its fail_at'th allocation failing.  Returns the
  * number of allocations the op made.
@@ -762,17 +1200,34 @@ run_step(uint64_t seed, uint64_t step, uint64_t inject)
 		fatal("out of memory");
 	memcpy(st.snap, st.m->m_data, st.snap_used);
 
-	switch (rnd(&r) % 3) {
+	alloc_calls = 0;
+	switch (rnd(&r) % 9) {
 	case 0:
-		arm(inject);
 		op_point(&r, &st);
 		break;
 	case 1:
-		arm(inject);
 		op_range(&r, &st);
 		break;
-	default:
+	case 2:
 		op_inplace(&r, &st);
+		break;
+	case 3:
+		op_pop(&r, &st);
+		break;
+	case 4:
+		op_add_many(&r, &st);
+		break;
+	case 5:
+		op_add_grow(&r, &st);
+		break;
+	case 6:
+		op_split(&r, &st);
+		break;
+	case 7:
+		op_offset(&r, &st);
+		break;
+	default:
+		op_resize(&r, &st);
 		break;
 	}
 	disarm();
@@ -781,6 +1236,7 @@ run_step(uint64_t seed, uint64_t step, uint64_t inject)
 	iv_free(&st.o);
 	sm_free(st.m);
 	free(st.buf);
+	free(st.buf2);
 	return (alloc_calls);
 }
 
