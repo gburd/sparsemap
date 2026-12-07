@@ -4396,7 +4396,7 @@ sm_get_size(sm_t *map)
 	 * chunk-walking size recompute must not run on a small body. */
 	if (__sm_is_small(map))
 		return (map->m_data_used);
-	if (map->m_data_used) {
+	if (map->m_data_used >= SM_SIZEOF_OVERHEAD) {
 		const size_t size = __sm_get_size_impl(map);
 		if (size != map->m_data_used) {
 			map->m_data_used = size;
@@ -4407,7 +4407,12 @@ sm_get_size(sm_t *map)
 		});
 		return (map->m_data_used);
 	}
-	return (map->m_data_used = __sm_get_size_impl(map));
+	/* Fewer used bytes than the header (a fresh sm_wrap): every reader
+	 * takes the uninitialized header slot as the empty map (see
+	 * __sm_get_chunk_count).  Report the empty map's size, and do not
+	 * walk the slot and store a size derived from it, which would make
+	 * the garbage header live. */
+	return (SM_SIZEOF_OVERHEAD);
 }
 
 /**
