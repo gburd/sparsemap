@@ -191,24 +191,42 @@ main(void)
 	}
 
 	/* (i) a MIXED payload word of all zeros or all ones.  The writers
-	 * store those as ZEROS / ONES flags; on a MIXED 0 word sm_maximum
-	 * reported a bit that is not a member and sm_is_empty disagreed
-	 * with sm_cardinality.  Slots 3 and 20 are MIXED, slot 3 holds
-	 * member 196, slot 20 holds the word under test. */
+	 * store those as ZEROS / ONES flags, and writers through 5.2.0 did
+	 * not; on a MIXED 0 word sm_maximum reported a bit that is not a
+	 * member.  sm_validate rejects the shape in memory, and the decode
+	 * entry points rewrite it to the flag form.  Slots 3 and 20 are
+	 * MIXED, slot 3 holds member 196, slot 20 holds the word under
+	 * test (members 1280..1343 when it is all ones). */
 	{
 		const uint64_t words[2] = { 0, UINT64_MAX };
+		const uint64_t want_desc[2] = { (uint64_t)2 << 6,
+			((uint64_t)2 << 6) | ((uint64_t)3 << 40) };
 		int k;
 		for (k = 0; k < 2; k++) {
-			sm_t *m;
+			sm_t *m, *raw;
+			uint64_t got;
 			memset(body, 0, sizeof body);
 			o = put(0, 1);
 			o = put(o, 0);
 			o = put(o, ((uint64_t)2 << 6) | ((uint64_t)2 << 40));
 			o = put(o, 0x10);
 			o = put(o, words[k]);
-			CHECK(reject("MIXED word 0 or ~0", o) == 0);
+			/* In memory, as a caller that wraps bytes without
+			 * sm_open sees them. */
+			raw = sm_wrap(body, sizeof body);
+			CHECK(raw != NULL);
+			raw->m_data_used = o;
+			CHECK(!sm_validate(raw));
+			sm_free(raw);
 			m = sm_open_copy(body, o, 64);
-			CHECK(m == NULL);
+			CHECK(m != NULL && sm_validate(m));
+			CHECK(sm_get_size(m) == o - 8);
+			memcpy(&got, sm_get_data(m) + 16, 8);
+			CHECK(got == want_desc[k]);
+			CHECK(sm_cardinality(m) == (k == 0 ? 1u : 65u));
+			CHECK(sm_maximum(m) == (k == 0 ? 196u : 1343u));
+			CHECK(sm_minimum(m) == 196);
+			sm_free(m);
 		}
 	}
 

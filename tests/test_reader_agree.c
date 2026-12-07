@@ -15,6 +15,9 @@
  * small-set word i bit b is i * 64 + b), and each library reader must
  * give the same answer.
  *
+ * Shapes the writers never produce are rewritten by the decode entry
+ * points, so they are accepted and checked like any other body.
+ *
  * SM_FUZZ_STEPS sets the number of generated bodies (default 20000,
  * about five seconds) and SM_FUZZ_SEED the seed.
  */
@@ -1286,13 +1289,10 @@ main(void)
 		m = sm_deserialize(wire, HDR + n);
 		check_open_copy(m, body, n);
 		parsed = ref_decode(&ref_a, body, n, &overlap);
-		/* The writers store a 0 or all-one word as a flag, and
-		 * sm_validate rejects the MIXED form (check (i)). */
-		if (parsed && ref_a.degen) {
+		/* A MIXED word of 0 or all ones is rewritten to its flag on
+		 * load, so the readers below see the canonical form. */
+		if (parsed && ref_a.degen)
 			degenerate++;
-			if (m != NULL)
-				fail("accepted a MIXED word of 0 or ~0", 0, 1, 0);
-		}
 		if (m == NULL)
 			continue;
 		accepted[cur_mode]++;

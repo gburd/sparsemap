@@ -4273,17 +4273,75 @@ sm_init(sm_t *map, uint8_t *data, const size_t size)
 }
 
 /*
- * Drop every chunk that holds no member from a chunk-mode map read from
- * untrusted bytes, before it is validated.  The writers never leave one
- * (sm_validate rejects them), but 5.8.5's sm_split could, and the
- * readers answer inconsistently on one: sm_minimum and sm_maximum
- * report an empty sparse chunk's edge, and the RLE readers count a
- * length-0 run as its full capacity.  An empty chunk holds no member,
- * so dropping it keeps the set.  The walk stops at the first chunk
- * that does not fit in m_data_used; sm_validate rejects that map.
+ * Remove `len` bytes at m_data offset `at` from a map's used bytes,
+ * shifting the bytes after them down.  NB: `at` counts from m_data, so
+ * it includes the chunk-count header, and m_data_used must too.
  */
 static void
-__sm_drop_empty_chunks(sm_t *map)
+__sm_canon_cut(sm_t *map, size_t at, size_t len)
+{
+	memmove(map->m_data + at, map->m_data + at + len,
+	    map->m_data_used - at - len);
+	map->m_data_used -= len;
+}
+
+/*
+ * Turn every MIXED slot of the sparse chunk at chunk-data offset `off`
+ * whose payload word is all zeros or all ones into a ZEROS or ONES flag,
+ * dropping the word.  Those slots hold the same members either way; the
+ * writers only store the flag form.  Returns the bytes removed.  NB: the
+ * whole chunk must lie inside m_data_used.
+ */
+static size_t
+__sm_canon_mixed(sm_t *map, size_t off)
+{
+	uint8_t *d = __sm_get_chunk_data(map, off) + SM_SIZEOF_OVERHEAD;
+	__sm_bitvec_t desc = __sm_load_u64(d);
+	size_t at = (size_t)(d - map->m_data) + sizeof(__sm_bitvec_t);
+	size_t removed = 0;
+	size_t s;
+
+	for (s = 0; s < SM_FLAGS_PER_INDEX; s++) {
+		__sm_bitvec_t w;
+		if (SM_CHUNK_GET_FLAGS(desc, s) != SM_PAYLOAD_MIXED) {
+			continue;
+		}
+		w = __sm_load_u64(map->m_data + at);
+		if (w != 0 && w != ~(__sm_bitvec_t)0) {
+			at += sizeof(__sm_bitvec_t);
+			continue;
+		}
+		SM_CHUNK_SET_FLAGS(desc, s,
+		    w == 0 ? SM_PAYLOAD_ZEROS : SM_PAYLOAD_ONES);
+		__sm_canon_cut(map, at, sizeof(__sm_bitvec_t));
+		removed += sizeof(__sm_bitvec_t);
+	}
+	__sm_store_u64(d, desc);
+	return (removed);
+}
+
+/*
+ * Rewrite a chunk-mode map read from untrusted bytes into the canonical
+ * form sm_validate checks, before it is validated, without changing a
+ * member.  Older writers left shapes the current ones never do, and the
+ * readers answer inconsistently on them, so sm_validate rejects them in
+ * memory and the decode entry points (sm_open, sm_open_copy and
+ * sm_deserialize) fix them here instead of refusing the file:
+ *
+ *   - A chunk that holds no member is dropped.  5.8.5's sm_split could
+ *     leave one; sm_minimum and sm_maximum reported an empty sparse
+ *     chunk's edge, and the RLE readers counted a length-0 run as its
+ *     full capacity.
+ *   - A MIXED payload word of all zeros or all ones becomes a ZEROS or
+ *     ONES flag (writers through 5.2.0 stored them).  sm_maximum and
+ *     sm_minimum reported a bit that is not a member, and sm_is_empty
+ *     said false with sm_cardinality 0.
+ *
+ * The walk stops at the first chunk that does not fit in m_data_used;
+ * sm_validate rejects that map.
+ */
+static void
+__sm_canonicalize(sm_t *map)
 {
 	size_t count;
 	size_t i;
@@ -4306,12 +4364,11 @@ __sm_drop_empty_chunks(sm_t *map)
 		if (SM_SIZEOF_OVERHEAD + off + size > map->m_data_used) {
 			return;
 		}
+		if (!__sm_chunk_is_rle(&chunk)) {
+			size -= __sm_canon_mixed(map, off);
+		}
 		if (__sm_chunk_is_empty_any(&chunk)) {
-			uint8_t *p = __sm_get_chunk_data(map, off);
-			memmove(p, p + size,
-			    map->m_data_used -
-			        (SM_SIZEOF_OVERHEAD + off + size));
-			map->m_data_used -= size;
+			__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off, size);
 			__sm_set_chunk_count(map,
 			    __sm_get_chunk_count(map) - 1);
 		} else {
@@ -4386,7 +4443,7 @@ sm_open(sm_t *map, uint8_t *data, const size_t size)
 	 * with an empty (valid) map -- the same contract sm_deserialize
 	 * already enforces. */
 	if (claimed_count == walked_count) {
-		__sm_drop_empty_chunks(map);
+		__sm_canonicalize(map);
 	}
 	if (claimed_count != walked_count || !sm_validate(map)) {
 		__sm_store_u64(&map->m_data[0], 0);
@@ -4435,7 +4492,7 @@ sm_open_copy(const uint8_t *data, size_t n, size_t slack)
 		/* Untrusted bytes: reject anything not structurally valid
 		 * rather than returning a half-parsed map. */
 		if (claimed_count == walked_count) {
-			__sm_drop_empty_chunks(m);
+			__sm_canonicalize(m);
 		}
 		if (claimed_count != walked_count || !sm_validate(m)) {
 			sm_free(m);
@@ -10145,7 +10202,9 @@ sm_validate(const sm_t *map)
 			 * readers disagree on the other form: a MIXED word of 0
 			 * made sm_maximum and sm_minimum report a bit that is
 			 * not a member and sm_is_empty say false with
-			 * sm_cardinality 0.  The payload words follow the
+			 * sm_cardinality 0.  The decode entry points rewrite it
+			 * (__sm_canonicalize), so only a map built in memory
+			 * can fail here.  The payload words follow the
 			 * descriptor, and chunk_size counted them above. */
 			{
 				const size_t nwords =
@@ -10461,7 +10520,7 @@ sm_deserialize(const uint8_t *in, size_t n)
 	map->m_data_used = body_len;
 
 	/* Validate the result; reject malformed input. */
-	__sm_drop_empty_chunks(map);
+	__sm_canonicalize(map);
 	if (!sm_validate(map)) {
 		sm_free(map);
 		return (NULL);
