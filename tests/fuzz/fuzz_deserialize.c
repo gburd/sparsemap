@@ -352,54 +352,7 @@ make_probes(sm_t *m, const uint8_t *data, size_t size, uint64_t *probes)
 }
 
 /*
- * True when a sparse chunk of m holds a MIXED slot whose payload word
- * is 0 or all ones.  The writer never emits that shape, and the readers
- * disagree on it (HARDEN-BUGS.md H34-2, which WP-H2 owns: sm_validate
- * will reject it).  Walks m's body in host order, as sm_open left it.
- * shortcut: maps of this shape are not checked; delete this filter once
- * WP-H2's sm_validate change is merged.
- */
-static bool
-mixed_payload_degenerate(sm_t *m)
-{
-	const uint8_t *p = sm_get_data(m);
-	const size_t used = sm_get_size(m);
-	uint64_t count;
-	size_t off = 8;
-	size_t c;
-
-	if (used < 8)
-		return (false);
-	memcpy(&count, p, sizeof(count));
-	if ((count >> 63) != 0)
-		return (false); /* small-set body */
-	for (c = 0; c < count && off + 16 <= used; c++) {
-		uint64_t desc;
-		int s;
-
-		memcpy(&desc, p + off + 8, sizeof(desc));
-		off += 16;
-		if ((desc >> 62) == 1)
-			continue; /* RLE: no payload words */
-		for (s = 0; s < 32; s++) {
-			uint64_t w;
-
-			if (((desc >> (2 * s)) & 3) != 2)
-				continue;
-			if (off + 8 > used)
-				return (false);
-			memcpy(&w, p + off, sizeof(w));
-			off += 8;
-			if (w == 0 || w == UINT64_MAX)
-				return (true);
-		}
-	}
-	return (false);
-}
-
-/*
- * Everything an accepted map must satisfy.  Returns false, checking
- * only sm_validate, for the shape mixed_payload_degenerate() filters.
+ * Everything an accepted map must satisfy.
  */
 static bool
 check_map(sm_t *m, const uint8_t *data, size_t size)
@@ -411,8 +364,6 @@ check_map(sm_t *m, const uint8_t *data, size_t size)
 	size_t np;
 
 	CHECK(sm_validate(m), "accepted map fails sm_validate");
-	if (mixed_payload_degenerate(m))
-		return (false);
 	card = sm_cardinality(m);
 	CHECK(sm_is_empty(m) == (card == 0), "is_empty vs cardinality %zu",
 	    card);
