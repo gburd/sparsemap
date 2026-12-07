@@ -1735,10 +1735,10 @@ double sm_jaccard_index(const sm_t *a, const sm_t *b);
  * @param[in]     arr  Array of indices (any order).
  * @param[in]     n    Length of `arr`.
  * @returns true if every add succeeded; false if a scratch allocation
- *          failed or any add returned SPARSEMAP_IDX_MAX (capacity
- *          exhausted -- use sm_add_many_grow to grow instead).  An
- *          input holding SM_IDX_MAX is rejected whole: false with
- *          errno=EINVAL and the map unchanged.
+ *          failed, or with errno=ENOSPC when the result does not fit
+ *          the map's buffer (use sm_add_many_grow to grow instead).
+ *          On false the map is unchanged.  An input holding SM_IDX_MAX
+ *          is rejected whole: false with errno=EINVAL.
  */
 bool sm_add_many(sm_t *map, const uint64_t *arr, size_t n);
 

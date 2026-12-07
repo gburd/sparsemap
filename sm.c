@@ -6572,6 +6572,7 @@ __sm_add_many_core(sm_t **mapp, const uint64_t *arr, size_t n, bool may_grow)
 	 */
 	if (!may_grow && __sm_cap(*mapp) < result->m_data_used) {
 		sm_free(result);
+		errno = ENOSPC;
 		return (false);
 	}
 
