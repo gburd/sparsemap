@@ -22,6 +22,11 @@
  * for an allocation failure alike, and the in-place wrappers took every
  * NULL as "empty": a failed allocation cleared dst and returned it as a
  * success.  They must return NULL and leave dst alone.
+ *
+ * sm_split restored both maps only when its body failed with ENOSPC.  A
+ * median split (idx SM_IDX_MAX) of a one-member small-set map has no
+ * split point and fails with errno 0, after the body has promoted the
+ * map to chunk form in place.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -158,6 +163,28 @@ inplace_alloc_failure(void)
 	}
 }
 
+/* sm_split at the median of a one-member small-set map. */
+static void
+split_median_single(void)
+{
+	sm_t *m = sm_create(64);
+	sm_t *other = sm_create(64);
+	snap_t s;
+	uint64_t rc;
+	sm_add(m, 0);
+	take(&s, m);
+	rc = sm_split(m, SM_IDX_MAX, other);
+	if (rc != SM_IDX_MAX || m->m_data_used != s.used ||
+	    memcmp(m->m_data, s.b, s.used) != 0 ||
+	    sm_cardinality(other) != 0) {
+		fprintf(stderr, "sm_split median of {0}: rc %" PRIu64 ", map "
+		    "%zu -> %zu bytes\n", rc, s.used, m->m_data_used);
+		failures++;
+	}
+	sm_free(m);
+	sm_free(other);
+}
+
 /* sm_add past the small-set span into a small-set map {0} with 16
  * bytes of slack: the promote fits, the new chunk does not. */
 static void
@@ -184,6 +211,7 @@ main(void)
 	add_past_small();
 	add_past_small_slack();
 	inplace_alloc_failure();
+	split_median_single();
 	if (failures) {
 		fprintf(stderr, "test_enospc_unchanged: %d failures\n",
 		    failures);

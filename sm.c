@@ -8987,8 +8987,8 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
  * word on either side, so a short buffer on either side used to stop it
  * part-way: members ended up in both maps, or in neither, while both
  * still passed sm_validate.  Snapshot the used bytes of both maps first
- * and restore them when the body reports ENOSPC.  The copy is O(map
- * size), the same order as the split itself.
+ * and restore them whenever the body fails.  The copy is O(map size),
+ * the same order as the split itself.
  */
 uint64_t
 sm_split(sm_t *map, uint64_t idx, sm_t *other)
@@ -9020,11 +9020,14 @@ sm_split(sm_t *map, uint64_t idx, sm_t *other)
 	errno = 0;
 	rc = __sm_split_body(map, idx, other);
 	err = errno;
-	if (err == ENOSPC) {
-		/* Neither buffer moved: the body never reallocates them.  A
-		 * step that reported ENOSPC while the body still returned
-		 * success leaves a result that cannot be trusted either, so
-		 * both outcomes undo and fail as documented. */
+	if (rc == SM_IDX_MAX || err == ENOSPC) {
+		/* Neither buffer moved: the body never reallocates them.
+		 * Restore on every failure, not only ENOSPC: a median split
+		 * with no split point (fewer than two members) returns here
+		 * after promoting a small-set map in place.  A step that
+		 * reported ENOSPC while the body still returned success
+		 * leaves a result that cannot be trusted either, so both
+		 * outcomes undo and fail. */
 		memcpy(map->m_data, save_map, used_map);
 		map->m_data_used = used_map;
 		memcpy(other->m_data, save_other, used_other);
