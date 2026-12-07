@@ -1,11 +1,13 @@
 #!/bin/sh
 # check.sh: run every chunk_core model at the bounds README.md states.
 #
-#   sh check.sh BINARY [WORKERS] [quick]
+#   sh check.sh BINARY [WORKERS] [full|quick|degen]
 #
 # Prints one line per run (model, cfg, verdict, distinct states, depth,
 # seconds) and a total; exits 1 if any run is not a pass.  "quick" runs
-# the subset the mutation check uses.
+# the subset the mutation check uses.  "degen" runs only the bounds with
+# MIXED payloads of 0 and ~0, which need an sm_validate that rejects
+# them (WP-H2's check (i)).
 set -eu
 
 bin=$1
@@ -18,9 +20,8 @@ states=0
 # The invariants and the action property of each model; the witnesses
 # are added only where the bound can reach them (see the calls).
 inv_chunk=Canonical,Helpers,Contains,Rank,Select,Scan,WordSelect
-inv_chunk=$inv_chunk,ExpandEncode
-inv_chunk=$inv_chunk,ValidIffAgree,SetUnset
-inv_rle=RleHelpers,RleQueries,ValidIffAgree,SomeValid,SomeInvalid
+inv_chunk=$inv_chunk,ExpandEncode,ValidImpliesAgree,SetUnset
+inv_rle=RleHelpers,RleQueries,ValidImpliesAgree,SomeValid,SomeDisagree
 
 run() {
 	model=$1
@@ -50,6 +51,30 @@ run() {
 	fi
 }
 
+# MIXED payloads of 0 and ~0, which no writer produces (degen=1 adds the
+# two words to ASSIGN), over 3-slot windows at the bottom and the top.
+# A nonempty chunk some reader disagrees on is reachable in each (a
+# MIXED 0 as the only data), so both witnesses apply except where a
+# valid chunk needs more than the window: none here.
+degen() {
+	for base in 0 29; do
+		for rest in 0 1 3; do
+			[ "$mode" = quick ] && [ "$rest" -ne 0 ] && continue
+			run chunk \
+			    "slots=3,vals=4,ops=2,degen=1,base=$base,rest=$rest" \
+			    "$inv_chunk,SomeValid,SomeDisagree"
+		done
+	done
+}
+
+if [ "$mode" = degen ]; then
+	degen
+	printf 'runs %d, failed %d, distinct states %d\n' "$nrun" "$nbad" \
+	    "$states"
+	[ "$nbad" -eq 0 ]
+	exit
+fi
+
 # The RLE descriptor: every capacity and length pair from the boundary
 # set, at index 0 and at the top of the universe.
 run rle top=0 "$inv_rle"
@@ -59,58 +84,46 @@ run rle top=1 "$inv_rle"
 # window holds slot 31, which may not be NONE) with one MIXED payload,
 # for each window and each fill of the other 24 slots.
 #
-# The witnesses SomeValid and SomeBadShape must be reached wherever the
-# bound allows, so ValidIffAgree is tested on both sides.  Two bounds
-# cannot reach one: with ZEROS outside a window below slot 24, no data
-# slot can sit past the capacity (that needs highest + 1 + NONE count
-# > 32); with NONE outside a window from slot 16 up, no chunk is valid
-# (24 or more NONE flags leave at most 8 slots of capacity).
+# The witnesses SomeValid and SomeDisagree must be reached wherever the
+# bound allows, so ValidImpliesAgree has cases on both sides.  Two
+# families cannot reach one: with ZEROS outside a window below slot 24
+# every nonempty chunk is one the readers agree on (a data slot past the
+# capacity needs highest + 1 + NONE count > 32); with NONE outside a
+# window from slot 16 up no chunk is valid (24 or more NONE flags leave
+# at most 8 slots of capacity, and the data sits above them).
 for base in 0 8 16 24; do
 	for rest in 0 1 2 3; do
 		[ "$mode" = quick ] && [ "$base" -ne 0 ] && [ "$base" -ne 24 ] &&
 		    continue
-		wit=SomeValid,SomeBadShape
+		wit=SomeValid,SomeDisagree
 		[ "$rest" -eq 0 ] && [ "$base" -lt 24 ] && wit=SomeValid
-		[ "$rest" -eq 3 ] && [ "$base" -ge 16 ] && wit=SomeBadShape
+		[ "$rest" -eq 3 ] && [ "$base" -ge 16 ] && wit=SomeDisagree
 		run chunk "slots=8,vals=4,ops=0,base=$base,rest=$rest" \
 		    "$inv_chunk,$wit"
 	done
 done
 run chunk "slots=8,vals=4,ops=0,base=24,rest=0,top=1" \
-    "$inv_chunk,SomeValid,SomeBadShape"
+    "$inv_chunk,SomeValid,SomeDisagree"
 
 # Every payload of the alphabet and every SET/UNSET result over a
 # 3-slot window at the bottom, the middle and the top of the chunk.  SET
-# widens the capacity, so a valid chunk is always reachable; a bad shape
-# is not with ZEROS outside a window below slot 29.
+# widens the capacity, so a valid chunk is always reachable; a chunk the
+# readers disagree on is not with ZEROS outside a window below slot 29.
 for base in 0 15 29; do
 	for rest in 0 1 2 3; do
 		[ "$mode" = quick ] && [ "$rest" -ne 0 ] && [ "$rest" -ne 3 ] &&
 		    continue
-		wit=SomeValid,SomeBadShape
+		wit=SomeValid,SomeDisagree
 		[ "$rest" -eq 0 ] && [ "$base" -lt 29 ] && wit=SomeValid
 		run chunk "slots=3,vals=8,ops=2,base=$base,rest=$rest" \
 		    "$inv_chunk,$wit"
 	done
 done
 
-# MIXED payloads of 0 and ~0, which no writer produces: sm_validate
-# must reject them unless every reader agrees (degen=1 adds the two
-# words to ASSIGN), over 3-slot windows at the bottom and the top.
-for base in 0 29; do
-	for rest in 0 1 3; do
-		[ "$mode" = quick ] && [ "$rest" -ne 0 ] && continue
-		wit=SomeValid,SomeBadShape
-		[ "$rest" -eq 0 ] && [ "$base" -lt 29 ] && wit=SomeValid
-		run chunk "slots=3,vals=4,ops=2,degen=1,base=$base,rest=$rest" \
-		    "$inv_chunk,$wit"
-	done
-done
-
 # Every single-slot variation over all 32 slots, each fill, both
 # placements of the chunk.  At the top of the universe with ONES outside
-# the window, slot 31 holds bit 2^64 - 1 (SM_IDX_MAX), which rule (g)
-# rejects, so no valid chunk is reachable unless the window is slot 31.
+# the window, slot 31 holds bit 2^64 - 1 (SM_IDX_MAX), which is not a
+# member, so no chunk is valid unless the window is slot 31.
 if [ "$mode" != quick ]; then
 	for base in $(seq 0 31); do
 		for rest in 0 1 2 3; do

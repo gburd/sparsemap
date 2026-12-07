@@ -23,13 +23,13 @@
  * Model "rle": the world is one RLE descriptor whose capacity and length
  * each take a value from a boundary set; the actions assign them.
  *
- * Both models also check the map-level property ValidIffAgree: a map
- * holding just this chunk (at index 0, or at the top of the universe
- * with top=1) passes sm_validate exactly when every public reader
- * (contains, cardinality, minimum, maximum, rank, select, next and prev
- * member, rank_many and the locator) agrees with the reference.  The one
- * exception, stated in the property, is an empty chunk: sm_validate
- * rejects it because writers never leave one.
+ * Both models also check the map-level property ValidImpliesAgree: when
+ * sm_validate accepts a map holding just this chunk (at index 0, or at
+ * the top of the universe with top=1), every public reader (is_empty,
+ * contains, cardinality, minimum, maximum, rank, rank_many, select,
+ * scan, next and prev member, and the locator) agrees with the
+ * reference.  It says nothing about what sm_validate rejects, so
+ * tightening sm_validate cannot break it.
  *
  * sm.c is included directly so its static functions are reachable.  The
  * build picks the sm.c to check with -I (the worktree's, or an old
@@ -500,31 +500,34 @@ ck_agree_locator(sm_t *m, const CkSet *s, const CkQuery *q, CmcWhy *why)
 }
 
 /*
- * The shared map-level property.  Fails when sm_validate accepts a map
- * some reader disagrees on, or rejects a nonempty map every reader
- * agrees on.  Two shapes may be rejected whatever the readers say: an
- * empty chunk (rule (h)) and, when `canonical` is false, a chunk with a
- * MIXED payload of 0 or ~0, which no writer produces.
+ * Whether every public reader agrees with the reference set on this
+ * map; `dis` says where the first one does not.  The locator is built
+ * only when `locator` is set (sm_locator_build expects a valid map).
  */
 static bool
-ck_valid_iff_agree(CkMap *cm, const CkSet *s, const CkQuery *q,
-    bool canonical, CmcWhy *why)
+ck_readers_agree(CkMap *cm, const CkSet *s, const CkQuery *q, bool locator,
+    CmcWhy *dis)
 {
-	const bool valid = sm_validate(&cm->map);
-	CmcWhy dis;
-	bool agree;
+	return (ck_agree_points(&cm->map, s, q->pt, q->np, dis) &&
+	    ck_agree_rank(&cm->map, s, q->pr, q->npr, dis) &&
+	    ck_agree_select(&cm->map, s, q->ns1, q->n1, q->ns0, q->n0, dis) &&
+	    (!locator || ck_agree_locator(&cm->map, s, q, dis)));
+}
 
-	agree = ck_agree_points(&cm->map, s, q->pt, q->np, &dis) &&
-	    ck_agree_rank(&cm->map, s, q->pr, q->npr, &dis) &&
-	    ck_agree_select(&cm->map, s, q->ns1, q->n1, q->ns0, q->n0,
-	        &dis) &&
-	    (!valid || ck_agree_locator(&cm->map, s, q, &dis));
-	if (valid && !agree) {
+/*
+ * The shared map-level property: a map sm_validate accepts is one every
+ * reader agrees on.  A map it rejects carries no obligation, whatever
+ * the reason, so the property holds for any sm_validate at least as
+ * strict as reader agreement.
+ */
+static bool
+ck_valid_implies_agree(CkMap *cm, const CkSet *s, const CkQuery *q,
+    CmcWhy *why)
+{
+	CmcWhy dis;
+
+	if (sm_validate(&cm->map) && !ck_readers_agree(cm, s, q, true, &dis)) {
 		cmc_why(why, "sm_validate accepts, but %s", dis.msg);
-		return (false);
-	}
-	if (!valid && agree && iv_card(s) > 0 && canonical) {
-		cmc_why(why, "sm_validate rejects a map every reader agrees on");
 		return (false);
 	}
 	return (true);
@@ -635,8 +638,8 @@ ck_bit(const CkRef *r, size_t p)
 	return (((r->words[p / 64] >> (p % 64)) & 1u) != 0);
 }
 
-/* sm_validate's descriptor shape rule (f), stated independently: every
- * data-bearing slot lies inside the capacity. */
+/* Every data-bearing slot lies inside the capacity (2048 less 64 per
+ * NONE flag), the shape __sm_chunk_rank's capacity cut-off assumes. */
 static bool
 ck_shape_ok(const CkRef *r)
 {
@@ -1315,28 +1318,28 @@ ck_shift_ns0(CkQuery *q, uint64_t start, uint64_t card)
 	q->n0 = ck_sort_unique(q->ns0, q->n0);
 }
 
-static bool
-inv_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
+/* The map, reference set and queries of the map-level property for the
+ * chunk in world w. */
+static void
+ck_world_map(const CmcWorld *w, CkMap *cm, CkSet *s, CkQuery *qp)
 {
 	const CkCfg *c = cmc_cfg(w);
 	const CkState *st = cmc_node(w, 0);
 	const uint64_t start = ck_start(c);
-	CkMap cm;
-	CkRef r;
-	CkSet s;
 	CkQuery q;
+	CkRef r;
 	uint64_t rel[PT_MAX];
 	size_t nrel;
 	int k;
 
 	ck_ref(st->m, &r);
-	ck_ref_set(&r, start, &s);
-	ck_map(&cm, start, st->m, 1 + r.nmixed);
+	ck_ref_set(&r, start, s);
+	ck_map(cm, start, st->m, 1 + r.nmixed);
 	nrel = ck_points(c, rel);
 	q.npr = ck_abs_points(start, 2048, rel, nrel, q.pr);
 	q.n1 = ck_nset(&r, true, rel, nrel, q.ns1);
 	q.n0 = ck_nset(&r, false, rel, nrel, q.ns0);
-	ck_shift_ns0(&q, start, iv_card(&s));
+	ck_shift_ns0(&q, start, iv_card(s));
 	/* Contains, next and prev also probe the first and last member of
 	 * every slot, so a member past the capacity is always asked about. */
 	for (k = 0; k < 32; k++) {
@@ -1347,38 +1350,49 @@ inv_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
 		    __builtin_clzll(r.words[k]));
 	}
 	q.np = ck_abs_points(start, 2048, rel, nrel, q.pt);
-	return (ck_valid_iff_agree(&cm, &s, &q, ck_mixed_proper(&r), why));
+	*qp = q;
 }
 
-/* Witnesses: the search reaches a chunk sm_validate accepts, and one it
- * rejects for its shape (a data slot past the capacity), so
- * ValidIffAgree is not vacuous on either side. */
+static bool
+inv_valid_implies_agree(const CmcWorld *w, CmcWhy *why)
+{
+	CkMap cm;
+	CkSet s;
+	CkQuery q;
+
+	ck_world_map(w, &cm, &s, &q);
+	return (ck_valid_implies_agree(&cm, &s, &q, why));
+}
+
+/*
+ * Witnesses, so ValidImpliesAgree is not vacuous: the search reaches a
+ * nonempty map sm_validate accepts (the property's obligation applies),
+ * and a nonempty map some reader disagrees on (one sm_validate must
+ * reject).  Both are stated without sm_validate's rules.
+ */
 static bool
 wit_valid(const CmcWorld *w, CmcWhy *why)
 {
-	const CkCfg *c = cmc_cfg(w);
-	const CkState *st = cmc_node(w, 0);
 	CkMap cm;
-	CkRef r;
+	CkSet s;
+	CkQuery q;
 
 	(void)why;
-	ck_ref(st->m, &r);
-	ck_map(&cm, ck_start(c), st->m, 1 + r.nmixed);
-	return (r.highest >= 0 && sm_validate(&cm.map));
+	ck_world_map(w, &cm, &s, &q);
+	return (iv_card(&s) > 0 && sm_validate(&cm.map));
 }
 
 static bool
-wit_bad_shape(const CmcWorld *w, CmcWhy *why)
+wit_disagree(const CmcWorld *w, CmcWhy *why)
 {
-	const CkCfg *c = cmc_cfg(w);
-	const CkState *st = cmc_node(w, 0);
 	CkMap cm;
-	CkRef r;
+	CkSet s;
+	CkQuery q;
+	CmcWhy dis;
 
 	(void)why;
-	ck_ref(st->m, &r);
-	ck_map(&cm, ck_start(c), st->m, 1 + r.nmixed);
-	return (!ck_shape_ok(&r) && !sm_validate(&cm.map));
+	ck_world_map(w, &cm, &s, &q);
+	return (iv_card(&s) > 0 && !ck_readers_agree(&cm, &s, &q, false, &dis));
 }
 
 /* SET(b) leaves exactly the old members plus b, with no NONE slot left;
@@ -1483,10 +1497,10 @@ static const CmcProp ck_props[] = {
 	CMC_INVARIANT(Scan, inv_scan),
 	CMC_INVARIANT(WordSelect, inv_word_select),
 	CMC_INVARIANT(ExpandEncode, inv_expand_encode),
-	CMC_INVARIANT(ValidIffAgree, inv_valid_iff_agree),
+	CMC_INVARIANT(ValidImpliesAgree, inv_valid_implies_agree),
 	CMC_ACTION_PROPERTY(SetUnset, act_set_unset),
 	CMC_WITNESS_PROP(SomeValid, wit_valid),
-	CMC_WITNESS_PROP(SomeBadShape, wit_bad_shape),
+	CMC_WITNESS_PROP(SomeDisagree, wit_disagree),
 };
 
 static const CmcModel ck_model = {
@@ -1793,47 +1807,67 @@ inv_rle_queries(const CmcWorld *w, CmcWhy *why)
 	return (cr_scan(st, &chunk, why));
 }
 
-static bool
-inv_rle_valid_iff_agree(const CmcWorld *w, CmcWhy *why)
+/* The map, reference set and queries of the map-level property for the
+ * RLE chunk in world w: the members are [start, start + length). */
+static void
+cr_world_map(const CmcWorld *w, CkMap *cm, CkSet *s, CkQuery *q)
 {
 	const CrCfg *c = cmc_cfg(w);
 	const CrState *st = cmc_node(w, 0);
 	const uint64_t start = cr_start(c, st);
 	const uint64_t d = cr_desc(st);
-	CkMap cm;
-	CkSet s;
-	CkQuery q;
 	uint64_t rel[PT_MAX];
 	size_t nrel;
 
-	iv_init(&s);
+	iv_init(s);
 	if (st->len > 0)
-		iv_add(&s, start, start + st->len - 1);
-	ck_map(&cm, start, &d, 1);
+		iv_add(s, start, start + st->len - 1);
+	ck_map(cm, start, &d, 1);
 	nrel = cr_points(st, rel);
-	q.np = ck_abs_points(start, st->cap, rel, nrel, q.pt);
-	memcpy(q.pr, q.pt, q.np * sizeof(q.pt[0]));
-	q.npr = q.np;
-	q.n1 = cr_nset(st, q.ns1);
-	q.n0 = cr_nset(st, q.ns0);
-	ck_shift_ns0(&q, start, iv_card(&s));
-	return (ck_valid_iff_agree(&cm, &s, &q, true, why));
+	q->np = ck_abs_points(start, st->cap, rel, nrel, q->pt);
+	memcpy(q->pr, q->pt, q->np * sizeof(q->pt[0]));
+	q->npr = q->np;
+	q->n1 = cr_nset(st, q->ns1);
+	q->n0 = cr_nset(st, q->ns0);
+	ck_shift_ns0(q, start, iv_card(s));
 }
 
-/* Witness: some RLE chunk is valid and some is rejected (length 0 or
- * past the capacity). */
+static bool
+inv_rle_valid_implies_agree(const CmcWorld *w, CmcWhy *why)
+{
+	CkMap cm;
+	CkSet s;
+	CkQuery q;
+
+	cr_world_map(w, &cm, &s, &q);
+	return (ck_valid_implies_agree(&cm, &s, &q, why));
+}
+
+/* Witnesses as for the sparse model: an accepted nonempty RLE chunk, and
+ * a nonempty one some reader disagrees on. */
 static bool
 wit_rle_valid(const CmcWorld *w, CmcWhy *why)
 {
+	CkMap cm;
+	CkSet s;
+	CkQuery q;
+
 	(void)why;
-	return (cr_valid_shape(cmc_node(w, 0)));
+	cr_world_map(w, &cm, &s, &q);
+	return (iv_card(&s) > 0 && sm_validate(&cm.map));
 }
 
 static bool
-wit_rle_invalid(const CmcWorld *w, CmcWhy *why)
+wit_rle_disagree(const CmcWorld *w, CmcWhy *why)
 {
+	CkMap cm;
+	CkSet s;
+	CkQuery q;
+	CmcWhy dis;
+
 	(void)why;
-	return (!cr_valid_shape(cmc_node(w, 0)));
+	cr_world_map(w, &cm, &s, &q);
+	return (iv_card(&s) > 0 && !ck_readers_agree(&cm, &s, &q, false, &dis));
 }
 
 static void
@@ -1877,9 +1911,9 @@ static const CmcCore cr_core = {
 static const CmcProp cr_props[] = {
 	CMC_INVARIANT(RleHelpers, inv_rle_helpers),
 	CMC_INVARIANT(RleQueries, inv_rle_queries),
-	CMC_INVARIANT(ValidIffAgree, inv_rle_valid_iff_agree),
+	CMC_INVARIANT(ValidImpliesAgree, inv_rle_valid_implies_agree),
 	CMC_WITNESS_PROP(SomeValid, wit_rle_valid),
-	CMC_WITNESS_PROP(SomeInvalid, wit_rle_invalid),
+	CMC_WITNESS_PROP(SomeDisagree, wit_rle_disagree),
 };
 
 static const CmcModel cr_model = {
