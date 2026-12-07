@@ -1973,13 +1973,23 @@ sm_t *sm_union_inplace(sm_t *dst, const sm_t *src);
 
 /** @brief In-place intersection: `dst := dst INT src`.
  *
- * Result always shrinks or stays same; never reallocates.
+ * The result is built in a scratch map and copied into dst.  Its
+ * encoding can be larger than dst's (an all-ONES chunk cut into a
+ * sparse pattern), in which case dst grows and may be relocated, as
+ * for sm_union_inplace.  Always assign the result.
+ *
+ * @returns The (possibly relocated) dst.  NULL on allocation failure,
+ *          with dst unchanged.
  */
 sm_t *sm_intersection_inplace(sm_t *dst, const sm_t *src);
 
 /** @brief In-place difference: `dst := dst \ src`.
  *
- * Result always shrinks or stays same; never reallocates.
+ * Same contract as sm_intersection_inplace(): removing members can
+ * still enlarge the encoding, so dst may grow and be relocated.
+ *
+ * @returns The (possibly relocated) dst.  NULL on allocation failure,
+ *          with dst unchanged.
  */
 sm_t *sm_difference_inplace(sm_t *dst, const sm_t *src);
 
