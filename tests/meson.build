@@ -64,6 +64,18 @@ foreach name : ['test_rle_standalone', 'test_heisenbug', 'test_empty_map', 'test
   test(name, exe, timeout : 300)
 endforeach
 
+# The ENOSPC / allocation-failure fuzzer.  This build stores a long run
+# as one chunk per 2048 bits, so its steps cost about ten times what
+# they do in the RLE build; run fewer by default (SM_FUZZ_STEPS in the
+# environment still overrides it).
+test_enospc_fuzz = executable('test_enospc_fuzz',
+  'test_enospc_fuzz.c',
+  dependencies : libsparsemap_dep,
+  c_args : test_defines,
+)
+test('test_enospc_fuzz', test_enospc_fuzz, env : ['SM_FUZZ_STEPS=2000'],
+  timeout : 300)
+
 # White-box check of the popcount chunk descriptor helpers against the
 # v5.8.5 byte-table loops.  Compiles its own copy of ../sm.c (like
 # test_hegel_white) to reach the file-static helpers.  On x86-64 a second
