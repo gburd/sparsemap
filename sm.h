@@ -2026,6 +2026,8 @@ bool sm_flip_range(sm_t *map, uint64_t lo, uint64_t hi);
  *   - sum of chunk sizes + SM_SIZEOF_OVERHEAD == m_data_used
  *   - no chunk overlaps the span of the one before it
  *   - bit SM_IDX_MAX is not set (it is not a member)
+ *   - every stored MIXED payload word has both a set and an unset bit
+ *     (the writers store all-zero and all-one words as flags)
  *
  * Useful as an after-deserialize sanity check.
  *

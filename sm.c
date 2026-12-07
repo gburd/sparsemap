@@ -10139,6 +10139,24 @@ sm_validate(const sm_t *map)
 				        (size_t)SM_BITS_PER_VECTOR > capacity)
 					return (false);
 			}
+			/* (i) every stored MIXED word holds both a set and an
+			 * unset bit.  The writers store an all-zero word as a
+			 * ZEROS flag and an all-one word as a ONES flag, and the
+			 * readers disagree on the other form: a MIXED word of 0
+			 * made sm_maximum and sm_minimum report a bit that is
+			 * not a member and sm_is_empty say false with
+			 * sm_cardinality 0.  The payload words follow the
+			 * descriptor, and chunk_size counted them above. */
+			{
+				const size_t nwords =
+				    chunk_size / sizeof(__sm_bitvec_t);
+				size_t k;
+				for (k = 1; k < nwords; k++) {
+					const __sm_bitvec_t w = chunk.m_data[k];
+					if (w == 0 || w == ~(__sm_bitvec_t)0)
+						return (false);
+				}
+			}
 		}
 		/* (c) [start, start + capacity) must not extend past the
 		 * addressable index space.  A chunk that ends exactly at 2^64

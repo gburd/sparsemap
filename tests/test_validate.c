@@ -190,6 +190,28 @@ main(void)
 		sm_free(m);
 	}
 
+	/* (i) a MIXED payload word of all zeros or all ones.  The writers
+	 * store those as ZEROS / ONES flags; on a MIXED 0 word sm_maximum
+	 * reported a bit that is not a member and sm_is_empty disagreed
+	 * with sm_cardinality.  Slots 3 and 20 are MIXED, slot 3 holds
+	 * member 196, slot 20 holds the word under test. */
+	{
+		const uint64_t words[2] = { 0, UINT64_MAX };
+		int k;
+		for (k = 0; k < 2; k++) {
+			sm_t *m;
+			memset(body, 0, sizeof body);
+			o = put(0, 1);
+			o = put(o, 0);
+			o = put(o, ((uint64_t)2 << 6) | ((uint64_t)2 << 40));
+			o = put(o, 0x10);
+			o = put(o, words[k]);
+			CHECK(reject("MIXED word 0 or ~0", o) == 0);
+			m = sm_open_copy(body, o, 64);
+			CHECK(m == NULL);
+		}
+	}
+
 	/* A legitimate map at the very top of the index space must NOT be
 	 * rejected: the last valid chunk ends exactly at 2^64. */
 	{
