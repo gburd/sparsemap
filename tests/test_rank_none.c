@@ -11,6 +11,9 @@
  * so it counted every later slot's bits 64 positions too low: on
  * {NONE, ONES} sm_rank(0, 63) was 64 and sm_rank(64, 127) was 0.
  *
+ * sm_scan had the same mistake in __sm_chunk_scan and delivered every
+ * later slot's members 64 positions too low.
+ *
  * The streams are built by hand so the descriptor shape is exact: random
  * flags per slot, NONE flags only where the capacity rule still holds,
  * random mixed payloads, and a second chunk after a gap.
@@ -43,6 +46,23 @@ fail(const char *what, int round, uint64_t at, uint64_t got, uint64_t want)
 		    round, what, (unsigned long long)at,
 		    (unsigned long long)got, (unsigned long long)want);
 	failures++;
+}
+
+/* sm_scan output, collected for comparison with the oracle walk. */
+static uint64_t scanned[4096];
+static size_t nscanned;
+
+static void
+collect(uint64_t vec[], size_t n, void *aux)
+{
+	size_t i;
+
+	(void)aux;
+	for (i = 0; i < n; i++) {
+		if (nscanned < 4096)
+			scanned[nscanned] = vec[i];
+		nscanned++;
+	}
 }
 
 static void
@@ -146,6 +166,8 @@ main(void)
 			sm_free(m);
 			continue;
 		}
+		nscanned = 0;
+		sm_scan(m, collect, 0, NULL);
 		/* Oracle index i maps to member i (chunk 0) or second + i - 2048. */
 		for (i = 0; i < 4096; i++) {
 			const uint64_t x = i < 2048 ? i : second + i - 2048;
@@ -158,6 +180,9 @@ main(void)
 				if (sm_select(m, ones, true) != x)
 					fail("select1", round, x,
 					    sm_select(m, ones, true), x);
+				if (ones >= nscanned || scanned[ones] != x)
+					fail("scan", round, x, ones < nscanned ?
+					    scanned[ones] : SM_IDX_MAX, x);
 				ones++;
 			}
 			if (i % 7 == 0 || oracle[i] != oracle[i ? i - 1 : 0]) {
@@ -170,6 +195,8 @@ main(void)
 					fail("rank_many", round, x, rm, ones);
 			}
 		}
+		if (nscanned != ones)
+			fail("scan count", round, 0, nscanned, ones);
 		card = sm_cardinality(m);
 		if (card != ones)
 			fail("cardinality", round, 0, card, ones);
