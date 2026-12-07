@@ -745,6 +745,20 @@ void sm_init(sm_t *map, uint8_t *data, size_t size);
  * used size from the buffer contents, making it suitable for deserializing a
  * previously-populated bitmap.
  *
+ * Bytes that do not form a valid map leave \a map the empty map (the
+ * buffer's header is zeroed).  Shapes older releases wrote are rewritten
+ * in place to the current form without changing a member: a MIXED word
+ * of all zeros or all ones becomes a flag, a NONE slot below a data slot
+ * becomes ZEROS, and an RLE capacity that is not a multiple of 2048
+ * becomes roundup(length, 2048).
+ *
+ * NB: 5.8.5 and earlier wrote an RLE run of up to 2^31 - 1 bits in one
+ * chunk, and the current form splits a run longer than 0x7FFFF800 bits
+ * in two, which needs 16 more bytes per such run.  When \a size leaves
+ * less room than that past the stream, sm_open sets errno to ENOSPC,
+ * leaves \a data unchanged, and makes \a map the empty map of capacity
+ * 0.  Open such a buffer with sm_open_copy(), which allocates the room.
+ *
  * @param[in,out] map   Pointer to an uninitialized sm_t.
  * @param[in]     data  Buffer containing serialized bitmap data.
  * @param[in]     size  Total capacity of \a data in bytes.
@@ -2028,6 +2042,13 @@ bool sm_flip_range(sm_t *map, uint64_t lo, uint64_t hi);
  *   - bit SM_IDX_MAX is not set (it is not a member)
  *   - every stored MIXED payload word has both a set and an unset bit
  *     (the writers store all-zero and all-one words as flags)
+ *   - no NONE slot sits below a data slot of a sparse chunk
+ *   - every RLE chunk's capacity is a positive multiple of 2048, at
+ *     most 0x7FFFF800; a run that reaches 2^64 ends its chunk there
+ *
+ * This is the form every writer produces.  sm_open(), sm_open_copy()
+ * and sm_deserialize() rewrite the older shapes it rejects before they
+ * validate, so it only fails on bytes built some other way.
  *
  * Useful as an after-deserialize sanity check.
  *

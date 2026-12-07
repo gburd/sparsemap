@@ -4344,6 +4344,160 @@ __sm_canon_none(__sm_bitvec_t desc)
 	return (desc & ~((__sm_desc_none_mask(desc) >> 1) & below));
 }
 
+/* Bytes one extra RLE piece of a split takes: its start and descriptor. */
+#define SM_CANON_PIECE (SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t))
+
+/*
+ * The pieces after the first that an RLE run of `length` bits splits
+ * into.  The writers since 5.9.0 cap a run at SM_CHUNK_RLE_MAX_BODY
+ * bits, and the 31-bit length field holds less than twice that, so the
+ * answer is 0 or 1.
+ */
+static inline size_t
+__sm_canon_extra_pieces(size_t length)
+{
+	return (length > SM_CHUNK_RLE_MAX_BODY ?
+	        (length - 1) / SM_CHUNK_RLE_MAX_BODY :
+	        0);
+}
+
+/* roundup(length, SM_CHUNK_MAX_CAPACITY): the capacity a writer gives a
+ * run of `length` bits when it lays the run down. */
+static inline size_t
+__sm_canon_rle_capacity(size_t length)
+{
+	return ((length + SM_CHUNK_MAX_CAPACITY - 1) / SM_CHUNK_MAX_CAPACITY *
+	    SM_CHUNK_MAX_CAPACITY);
+}
+
+/*
+ * True when an RLE capacity has the form the writers store: a positive
+ * multiple of SM_CHUNK_MAX_CAPACITY, at most SM_CHUNK_RLE_MAX_BODY.  A
+ * writer lays a run down with capacity roundup(length, 2048) and keeps
+ * the capacity when sm_remove shortens the run from its end, so any
+ * such multiple at or above the length occurs.
+ */
+static inline bool
+__sm_rle_capacity_ok(size_t capacity)
+{
+	return (capacity > 0 && capacity % SM_CHUNK_MAX_CAPACITY == 0 &&
+	    capacity <= SM_CHUNK_RLE_MAX_BODY);
+}
+
+/*
+ * Give the RLE chunk at chunk-data offset `off` a capacity of the form
+ * the writers store (__sm_rle_capacity_ok), and split a run longer than
+ * SM_CHUNK_RLE_MAX_BODY into SM_CHUNK_RLE_MAX_BODY-bit pieces, as the
+ * writers since 5.9.0 do (5.8.5 grew one RLE chunk to 2^31 - 1 bits).
+ * Older writers also left capacities that are not a multiple of 2048,
+ * anything up to 0x7FFFFFFF or below 2048, and sm_union and sm_add near
+ * the end of such a chunk built maps sm_validate rejects; those become
+ * roundup(length, 2048).  A capacity already of the writers' form is
+ * left alone, so a canonical stream keeps its bytes.  No member moves:
+ * the run and its start stay put.  The new capacity never reaches the
+ * next chunk, because that chunk starts on a 2048 boundary at or past
+ * start + length.  A split piece starts on a 2048 boundary too, since
+ * SM_CHUNK_RLE_MAX_BODY is a multiple of 2048, and a run that ends at
+ * 2^64 still does: start + length <= 2^64 bounds every piece.
+ *
+ * Returns the number of chunks added.  A split that does not fit the
+ * buffer's capacity is skipped, leaving a run sm_validate rejects; the
+ * entry points reserve the room first (__sm_canon_split_need).  NB: the
+ * chunk must lie inside m_data_used with a length in (0, capacity].
+ */
+static size_t
+__sm_canon_rle(sm_t *map, size_t off)
+{
+	uint8_t *p = __sm_get_chunk_data(map, off);
+	const __sm_idx_t start = __sm_load_idx(p);
+	__sm_chunk_t chunk;
+	size_t length;
+	size_t extra;
+	size_t i;
+
+	__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+	length = __sm_chunk_rle_get_length(&chunk);
+	extra = __sm_canon_extra_pieces(length);
+	if (extra == 0) {
+		if (!__sm_rle_capacity_ok(__sm_chunk_rle_get_capacity(&chunk))) {
+			__sm_chunk_rle_set_capacity(&chunk,
+			    __sm_canon_rle_capacity(length));
+		}
+		return (0);
+	}
+	if (extra * SM_CANON_PIECE > __sm_cap(map) - map->m_data_used) {
+		return (0);
+	}
+	/* The first piece stays here; each later one follows the piece
+	 * before it.  Only the last piece can be shorter. */
+	__sm_chunk_rle_set_capacity(&chunk, SM_CHUNK_RLE_MAX_BODY);
+	__sm_chunk_rle_set_length(&chunk, SM_CHUNK_RLE_MAX_BODY);
+	for (i = 1; i <= extra; i++) {
+		const size_t rest = length - i * SM_CHUNK_RLE_MAX_BODY;
+		const size_t len = rest < SM_CHUNK_RLE_MAX_BODY ? rest :
+		    SM_CHUNK_RLE_MAX_BODY;
+		const size_t at = SM_SIZEOF_OVERHEAD + off + i * SM_CANON_PIECE;
+		SM_ALIGNAS(__sm_bitvec_t) uint8_t piece[SM_CANON_PIECE];
+		__sm_chunk_t pc;
+		__sm_store_idx(piece,
+		    start + (__sm_idx_t)(i * SM_CHUNK_RLE_MAX_BODY));
+		memset(piece + SM_SIZEOF_OVERHEAD, 0, sizeof(__sm_bitvec_t));
+		__sm_chunk_init(&pc, piece + SM_SIZEOF_OVERHEAD);
+		__sm_chunk_set_rle(&pc);
+		__sm_chunk_rle_set_capacity(&pc, __sm_canon_rle_capacity(len));
+		__sm_chunk_rle_set_length(&pc, len);
+		memmove(map->m_data + at + SM_CANON_PIECE, map->m_data + at,
+		    map->m_data_used - at);
+		memcpy(map->m_data + at, piece, SM_CANON_PIECE);
+		map->m_data_used += SM_CANON_PIECE;
+	}
+	__sm_set_chunk_count(map, __sm_get_chunk_count(map) + extra);
+	return (extra);
+}
+
+/*
+ * The bytes __sm_canonicalize's RLE splits will add to `map`.  It walks
+ * the same chunks __sm_canonicalize does and stops where it stops.  The
+ * other rewrites only shrink the stream, so a map with this many free
+ * bytes past m_data_used can always be canonicalized in place.
+ */
+static size_t
+__sm_canon_split_need(const sm_t *map)
+{
+	size_t count;
+	size_t i;
+	size_t off = 0;
+	size_t need = 0;
+	if (map->m_data_used < SM_SIZEOF_OVERHEAD || __sm_is_small(map)) {
+		return (0);
+	}
+	count = __sm_get_chunk_count(map);
+	for (i = 0; i < count; i++) {
+		__sm_chunk_t chunk;
+		size_t size;
+		if (SM_SIZEOF_OVERHEAD + off + SM_SIZEOF_OVERHEAD +
+		        sizeof(__sm_bitvec_t) >
+		    map->m_data_used) {
+			break;
+		}
+		__sm_chunk_init(&chunk,
+		    __sm_get_chunk_data(map, off) + SM_SIZEOF_OVERHEAD);
+		size = SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+		if (SM_SIZEOF_OVERHEAD + off + size > map->m_data_used) {
+			break;
+		}
+		if (__sm_chunk_is_rle(&chunk)) {
+			const size_t len = __sm_chunk_rle_get_length(&chunk);
+			if (len > __sm_chunk_rle_get_capacity(&chunk)) {
+				break;
+			}
+			need += __sm_canon_extra_pieces(len) * SM_CANON_PIECE;
+		}
+		off += size;
+	}
+	return (need);
+}
+
 /*
  * Rewrite a chunk-mode map read from untrusted bytes into the canonical
  * form sm_validate checks, before it is validated, without changing a
@@ -4363,9 +4517,15 @@ __sm_canon_none(__sm_bitvec_t desc)
  *   - A NONE flag below a data-bearing slot becomes ZEROS (writers
  *     through 5.2.0 left them).  sm_offset shifted the NONE along and
  *     built a map sm_validate rejects.
+ *   - An RLE capacity that is not a positive multiple of 2048 up to
+ *     SM_CHUNK_RLE_MAX_BODY becomes roundup(length, 2048), and a run
+ *     longer than SM_CHUNK_RLE_MAX_BODY is split (see __sm_canon_rle).
  *
- * The walk stops at the first chunk that does not fit in m_data_used;
- * sm_validate rejects that map.
+ * Canonicalization is the identity on a canonical stream, so it is
+ * idempotent.  Only a split grows the stream; the caller reserves
+ * __sm_canon_split_need bytes past m_data_used first.  The walk stops at
+ * the first chunk that does not fit in m_data_used, or whose run is
+ * longer than its capacity; sm_validate rejects that map.
  */
 static void
 __sm_canonicalize(sm_t *map)
@@ -4391,18 +4551,55 @@ __sm_canonicalize(sm_t *map)
 		if (SM_SIZEOF_OVERHEAD + off + size > map->m_data_used) {
 			return;
 		}
-		if (!__sm_chunk_is_rle(&chunk)) {
-			size -= __sm_canon_mixed(map, off);
-			chunk.m_data[0] = __sm_canon_none(chunk.m_data[0]);
-		}
 		if (__sm_chunk_is_empty_any(&chunk)) {
 			__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off, size);
 			__sm_set_chunk_count(map,
 			    __sm_get_chunk_count(map) - 1);
-		} else {
-			off += size;
+			continue;
 		}
+		if (!__sm_chunk_is_rle(&chunk)) {
+			size -= __sm_canon_mixed(map, off);
+			chunk.m_data[0] = __sm_canon_none(chunk.m_data[0]);
+			if (__sm_chunk_is_empty_any(&chunk)) {
+				__sm_canon_cut(map, SM_SIZEOF_OVERHEAD + off,
+				    size);
+				__sm_set_chunk_count(map,
+				    __sm_get_chunk_count(map) - 1);
+				continue;
+			}
+		} else if (__sm_chunk_rle_get_length(&chunk) >
+		    __sm_chunk_rle_get_capacity(&chunk)) {
+			return;
+		} else {
+			const size_t added = __sm_canon_rle(map, off);
+			size += added * SM_CANON_PIECE;
+			count += added;
+			i += added;
+		}
+		off += size;
 	}
+}
+
+/*
+ * Make room in a map the library owns for __sm_canonicalize's splits,
+ * then canonicalize it.  Returns the map, which may have moved, or NULL
+ * after freeing it when the larger buffer cannot be allocated.
+ */
+static sm_t *
+__sm_canonicalize_owned(sm_t *map)
+{
+	const size_t need = __sm_canon_split_need(map);
+	if (need > __sm_cap(map) - map->m_data_used) {
+		sm_t *m = sm_set_data_size(map, NULL,
+		    (map->m_data_used + need + 7) & ~(size_t)7);
+		if (m == NULL) {
+			sm_free(map);
+			return (NULL);
+		}
+		map = m;
+	}
+	__sm_canonicalize(map);
+	return (map);
 }
 
 /**
@@ -4471,6 +4668,17 @@ sm_open(sm_t *map, uint8_t *data, const size_t size)
 	 * with an empty (valid) map -- the same contract sm_deserialize
 	 * already enforces. */
 	if (claimed_count == walked_count) {
+		/* A split that does not fit the caller's buffer: leave the
+		 * buffer as it is, so the caller can retry with sm_open_copy
+		 * or a larger buffer, and make the map the empty map of
+		 * capacity 0, as for a buffer too short for the header. */
+		if (__sm_canon_split_need(map) >
+		    __sm_cap(map) - map->m_data_used) {
+			__sm_set_cap_kind(map, 0, SM_WRAPPED);
+			map->m_data_used = 0;
+			errno = ENOSPC;
+			return;
+		}
 		__sm_canonicalize(map);
 	}
 	if (claimed_count != walked_count || !sm_validate(map)) {
@@ -4520,7 +4728,10 @@ sm_open_copy(const uint8_t *data, size_t n, size_t slack)
 		/* Untrusted bytes: reject anything not structurally valid
 		 * rather than returning a half-parsed map. */
 		if (claimed_count == walked_count) {
-			__sm_canonicalize(m);
+			m = __sm_canonicalize_owned(m);
+			if (m == NULL) {
+				return (NULL);
+			}
 		}
 		if (claimed_count != walked_count || !sm_validate(m)) {
 			sm_free(m);
@@ -10179,6 +10390,21 @@ sm_validate(const sm_t *map)
 		    __sm_chunk_rle_get_length(&chunk) > capacity) {
 			return (false);
 		}
+		/* (j) an RLE chunk's capacity is a positive multiple of 2048
+		 * no larger than SM_CHUNK_RLE_MAX_BODY (__sm_rle_capacity_ok),
+		 * which with (a) also bounds the run.  The writers lay a run
+		 * down with capacity roundup(length, 2048) and keep it when
+		 * sm_remove shortens the run from its end.  sm_union and
+		 * sm_add next to the end of any other capacity built maps
+		 * this function rejects.  A run that reaches 2^64 needs no
+		 * exception: its start is a multiple of 2048, so the chunk
+		 * ends exactly at 2^64, which (c) allows.  The decode entry
+		 * points rewrite older capacities (__sm_canonicalize), so
+		 * only a map built in memory can fail here. */
+		if (__sm_chunk_is_rle(&chunk) &&
+		    !__sm_rle_capacity_ok(capacity)) {
+			return (false);
+		}
 		/* (h) every chunk holds a member: the writers drop a chunk
 		 * once it empties, and the readers disagree on an empty one
 		 * (the RLE readers count a length-0 run as its capacity, and
@@ -10537,7 +10763,10 @@ sm_deserialize(const uint8_t *in, size_t n)
 	map->m_data_used = body_len;
 
 	/* Validate the result; reject malformed input. */
-	__sm_canonicalize(map);
+	map = __sm_canonicalize_owned(map);
+	if (map == NULL) {
+		return (NULL);
+	}
 	if (!sm_validate(map)) {
 		sm_free(map);
 		return (NULL);
