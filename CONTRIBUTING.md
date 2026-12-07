@@ -69,22 +69,48 @@ CI runs both on every push.  Patches that fail either are returned.
 ./scripts/measure_coverage.sh builddir-coverage
 ```
 
+Set `FUZZ_CORPUS_DESERIALIZE` and `FUZZ_CORPUS_OPS` to campaign
+corpus directories to count them too, and run
+`scripts/unreached_errors.py coverage/coverage.info sm.c` for the
+error branches nothing reaches.
+
 We aim for ≥ 80% line and ≥ 80% branch coverage.  New code without
 tests is unwelcome; new code without branch coverage is unwelcome.
 
 ## Fuzzing
 
-The library has a libFuzzer harness for the deserialization path:
+Two libFuzzer targets live in `tests/fuzz/`: `fuzz_deserialize`
+(untrusted bytes through `sm_deserialize`, `sm_open_copy` and
+`sm_open`; every reader must agree on what they accept) and `fuzz_ops`
+(operation programs against two maps and an interval-set oracle).  They
+need clang:
 
 ```
-meson setup builddir-fuzz -Dfuzz=enabled
+CC=clang meson setup builddir-fuzz -Dfuzz=enabled
 ninja -C builddir-fuzz
-./builddir-fuzz/tests/fuzz_deserialize tests/fuzz-corpus/ -max_total_time=60
+mkdir -p work
+./builddir-fuzz/tests/fuzz/fuzz_deserialize work tests/fuzz-corpus \
+    tests/fuzz/corpus/deserialize -max_total_time=600
+./builddir-fuzz/tests/fuzz/fuzz_ops work tests/fuzz/corpus/ops \
+    -max_total_time=600
 ```
 
-Patches that touch `sm_open`, `sm_deserialize`, or any chunk-codec
-parsing path should be exercised against the fuzzer for at least
-10 minutes locally before submission.
+Fuzz into a scratch directory (`work` above), never into the
+checked-in seeds.  The meson suite replays the seeds with any compiler
+(`fuzz_deserialize_replay`, `fuzz_ops_replay`).  Patches that touch
+`sm_open`, `sm_deserialize`, a chunk-codec parsing path or a mutating
+operation should run the matching target for at least 10 minutes
+locally before submission.
+
+## Cross-implementation checks
+
+`scripts/wire_corpus.sh` has the C library, the Zig port (when `zig`
+is on PATH), the RLE-free library (`NO_RLE_SRC=<dir with its sm.c>`)
+and the Rust crate (`RUST_DIR=<rust dir>`, default `rust/` on the
+ports/rust branch) each write every shape in `tests/wire/shapes.txt`
+and read every other's streams.  `zig build diff -- --seed N --seconds
+S` in `zig/interop` runs the Zig/C differential soak.  CI runs both on
+every push and longer versions nightly.
 
 ## Code style
 
