@@ -9967,6 +9967,21 @@ __sm_replace_buffer(sm_t *dst, sm_t *result)
 	return (dst);
 }
 
+/*
+ * Install the out-of-place result of an in-place set operation.  The
+ * set-op constructors return NULL both for an empty result and when an
+ * allocation fails, so `empty` (computed by the caller without
+ * allocating) says which it was: a NULL result for a non-empty answer is
+ * an allocation failure, reported as NULL with dst untouched.
+ */
+static sm_t *
+__sm_inplace_finish(sm_t *dst, sm_t *result, bool empty)
+{
+	if (result == NULL && !empty)
+		return (NULL);
+	return (__sm_replace_buffer(dst, result));
+}
+
 sm_t *
 sm_union_inplace(sm_t *dst, const sm_t *src)
 {
@@ -9981,12 +9996,14 @@ sm_union_inplace(sm_t *dst, const sm_t *src)
 			return (NULL);
 		return (__sm_replace_buffer(dst, copy));
 	}
-	return (__sm_replace_buffer(dst, sm_union(dst, src)));
+	/* Both sides are non-empty, so the union is too. */
+	return (__sm_inplace_finish(dst, sm_union(dst, src), false));
 }
 
 sm_t *
 sm_intersection_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	if (sm_is_empty(dst))
@@ -9995,30 +10012,40 @@ sm_intersection_inplace(sm_t *dst, const sm_t *src)
 		sm_clear(dst);
 		return (dst);
 	}
-	return (__sm_replace_buffer(dst, sm_intersection(dst, src)));
+	r = sm_intersection(dst, src);
+	return (__sm_inplace_finish(dst, r, r == NULL && !sm_overlap(dst, src)));
 }
 
 sm_t *
 sm_difference_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	if (sm_is_empty(dst) || sm_is_empty(src))
 		return (dst);
-	return (__sm_replace_buffer(dst, sm_difference(dst, src)));
+	r = sm_difference(dst, src);
+	return (__sm_inplace_finish(dst, r,
+	    r == NULL && !sm_nonempty_difference(dst, src)));
 }
 
 sm_t *
 sm_xor_inplace(sm_t *dst, const sm_t *src)
 {
+	sm_t *r;
 	if (dst == NULL)
 		return (NULL);
 	/* XOR with nothing is a no-op; XOR into nothing is a copy of src. */
 	if (sm_is_empty(src))
 		return (dst);
-	if (sm_is_empty(dst))
-		return (__sm_replace_buffer(dst, sm_copy(src)));
-	return (__sm_replace_buffer(dst, sm_xor(dst, src)));
+	if (sm_is_empty(dst)) {
+		r = sm_copy(src);
+		if (r == NULL)
+			return (NULL);
+		return (__sm_replace_buffer(dst, r));
+	}
+	r = sm_xor(dst, src);
+	return (__sm_inplace_finish(dst, r, r == NULL && sm_equals(dst, src)));
 }
 
 /* -------------------------------------------------------------------

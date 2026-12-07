@@ -17,9 +17,16 @@
  *   - failure with the documented errno, and the map's used size and
  *     used bytes equal the snapshot exactly.
  *
+ * Each step then runs again once per allocation the op made, with that
+ * allocation failing (sm_set_allocator hooks): the op must still either
+ * succeed and match the oracle, or fail and leave the used bytes as they
+ * were.  Run under ASan with detect_leaks to catch a failure path that
+ * leaks.
+ *
  * SM_FUZZ_STEPS sets the number of steps (default 20000), SM_FUZZ_SEED
- * the seed (default 1), and SM_FUZZ_STEP runs that one step only, to
- * reproduce a reported failure.
+ * the seed (default 1), SM_FUZZ_MAX_INJECT the most allocations failed
+ * per step (default 64), and SM_FUZZ_STEP (with SM_FUZZ_FAIL_AT) runs
+ * that one step only, to reproduce a reported failure.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -219,11 +226,68 @@ enum {
 	OP_ADD_RANGE,
 	OP_REMOVE_RANGE,
 	OP_FLIP_RANGE,
+	OP_UNION_INPLACE,
+	OP_INTERSECTION_INPLACE,
+	OP_DIFFERENCE_INPLACE,
+	OP_XOR_INPLACE,
 	NOPS
 };
 
 static const char *const op_names[NOPS] = { "sm_add", "sm_remove",
-	"sm_assign", "sm_add_range", "sm_remove_range", "sm_flip_range" };
+	"sm_assign", "sm_add_range", "sm_remove_range", "sm_flip_range",
+	"sm_union_inplace", "sm_intersection_inplace",
+	"sm_difference_inplace", "sm_xor_inplace" };
+
+/*
+ * Allocation-failure injection.  The fuzzer installs these hooks with
+ * sm_set_allocator.  While armed they count malloc and realloc calls
+ * and fail the one numbered fail_at (1-based; 0 fails none).
+ */
+static bool armed;
+static uint64_t alloc_calls;
+static uint64_t fail_at;
+static bool injected; /* the armed op saw a failed allocation */
+
+static bool
+inject_now(void)
+{
+	if (!armed)
+		return (false);
+	alloc_calls++;
+	if (alloc_calls == fail_at) {
+		injected = true;
+		return (true);
+	}
+	return (false);
+}
+
+static void *
+f_malloc(size_t n)
+{
+	return (inject_now() ? NULL : malloc(n));
+}
+
+static void *
+f_realloc(void *p, size_t n)
+{
+	return (inject_now() ? NULL : realloc(p, n));
+}
+
+/* Count (and with n > 0 fail the n'th of) the allocations that follow. */
+static void
+arm(uint64_t n)
+{
+	alloc_calls = 0;
+	fail_at = n;
+	injected = false;
+	armed = true;
+}
+
+static void
+disarm(void)
+{
+	armed = false;
+}
 
 /* Per op: calls that succeeded, and calls that failed as allowed. */
 static uint64_t n_ok[NOPS];
@@ -241,6 +305,7 @@ typedef struct {
 	uint8_t *snap;   /* the used bytes before the op */
 	size_t snap_used;
 	char what[160];  /* the op, for a failure report */
+	uint64_t fail_at; /* the injected allocation failure, 0 = none */
 } step_t;
 
 /* Set by SM_FUZZ_STEP: dump the oracle and both byte images. */
@@ -263,10 +328,11 @@ violation(const step_t *st, const char *why)
 	failures++;
 	if (failures <= 20)
 		fprintf(stderr,
-		    "seed %" PRIu64 " step %" PRIu64 " (%s, spare %zu, %zu "
-		    "intervals): %s: %s\n",
-		    st->seed, st->step, st->buf ? "wrapped" : "owned",
-		    st->spare, st->o.n, st->what, why);
+		    "seed %" PRIu64 " step %" PRIu64 " fail_at %" PRIu64
+		    " (%s, spare %zu, %zu intervals): %s: %s\n",
+		    st->seed, st->step, st->fail_at,
+		    st->buf ? "wrapped" : "owned", st->spare, st->o.n,
+		    st->what, why);
 	if (!verbose)
 		return;
 	for (i = 0; i < st->o.n; i++)
@@ -289,7 +355,8 @@ judge_ok(const step_t *st, const iv_t *after)
 /*
  * The call reported failure: `failed` says the return value was the
  * failure value, `err` is errno after the call and `want` the errno sm.h
- * documents.  The used bytes must equal the snapshot.
+ * documents (0: the call has no documented failure but allocation).
+ * The used bytes must equal the snapshot.
  */
 static void
 judge_failed(const step_t *st, bool failed, int err, int want)
@@ -298,7 +365,13 @@ judge_failed(const step_t *st, bool failed, int err, int want)
 		violation(st, "returned neither success nor failure");
 		return;
 	}
-	if (err != want) {
+	/* Under an injected allocation failure any errno will do; sm.h
+	 * names none for it. */
+	if (!injected && want == 0) {
+		violation(st, "failed with no allocation failure");
+		return;
+	}
+	if (!injected && err != want) {
 		violation(st, "failed with the wrong errno");
 		return;
 	}
@@ -524,6 +597,7 @@ op_point(rng_t *r, step_t *st)
 	else
 		rc = value ? sm_add(st->m, idx) : sm_remove(st->m, idx);
 	err = errno;
+	disarm();
 	if (idx == SM_IDX_MAX)
 		judge_failed(st, rc == SM_IDX_MAX, err, EINVAL);
 	else if (rc == idx)
@@ -580,21 +654,100 @@ op_range(rng_t *r, step_t *st)
 	else
 		ok = sm_flip_range(st->m, lo, hi);
 	err = errno;
+	disarm();
 	if (ok)
 		judge_ok_range(st, kind, lo, hi);
 	else
 		judge_failed(st, true, err, ENOSPC);
 }
 
-/* One step: shape, tighten, snapshot, one op, judge. */
+/* *out := a OP b for kind 0 union, 1 intersection, 2 difference, 3 xor. */
 static void
-run_step(uint64_t seed, uint64_t step)
+iv_setop(iv_t *out, const iv_t *a, const iv_t *b, int kind)
+{
+	iv_t diff;
+	size_t i;
+	iv_copy(out, a);
+	for (i = 0; i < b->n; i++) {
+		if (kind == 0)
+			iv_add(out, b->lo[i], b->hi[i]);
+		else if (kind == 3)
+			iv_flip(out, b->lo[i], b->hi[i]);
+		else
+			iv_del(out, b->lo[i], b->hi[i]);
+	}
+	if (kind != 1)
+		return;
+	/* a INT b = a \ (a \ b). */
+	diff = *out;
+	iv_copy(out, a);
+	for (i = 0; i < diff.n; i++)
+		iv_del(out, diff.lo[i], diff.hi[i]);
+	iv_free(&diff);
+}
+
+/*
+ * The in-place set operations: the (possibly relocated) dst on success,
+ * NULL on allocation failure with dst unchanged.  They grow dst instead
+ * of failing with ENOSPC.  One src in eight is a copy of dst, so that
+ * intersection, difference and xor also produce empty results.
+ */
+static void
+op_inplace(rng_t *r, step_t *st)
+{
+	static sm_t *(*const fns[4])(sm_t *, const sm_t *) = {
+		sm_union_inplace, sm_intersection_inplace,
+		sm_difference_inplace, sm_xor_inplace
+	};
+	const int kind = (int)(rnd(r) % 4);
+	iv_t so = { 0 };
+	iv_t after;
+	sm_t *src;
+	sm_t *res;
+	int err;
+	st->op = OP_UNION_INPLACE + kind;
+	disarm();
+	if (rnd(r) % 8 == 0) {
+		src = sm_copy(st->m);
+		iv_copy(&so, &st->o);
+	} else {
+		src = build(r, &so);
+	}
+	if (src == NULL)
+		fatal("could not build src");
+	snprintf(st->what, sizeof(st->what), "%s(src of %zu intervals)",
+	    op_names[st->op], so.n);
+	arm(st->fail_at);
+	errno = 0;
+	res = fns[kind](st->m, src);
+	err = errno;
+	disarm();
+	iv_setop(&after, &st->o, &so, kind);
+	if (res != NULL) {
+		st->m = res;
+		judge_ok(st, &after);
+	} else {
+		judge_failed(st, true, err, 0);
+	}
+	iv_free(&after);
+	iv_free(&so);
+	sm_free(src);
+}
+
+/*
+ * One step: shape, tighten, snapshot, one op, judge.  With fail_at > 0
+ * the op runs with its fail_at'th allocation failing.  Returns the
+ * number of allocations the op made.
+ */
+static uint64_t
+run_step(uint64_t seed, uint64_t step, uint64_t inject)
 {
 	step_t st;
 	rng_t r;
 	memset(&st, 0, sizeof(st));
 	st.seed = seed;
 	st.step = step;
+	st.fail_at = inject;
 	r.s = seed * UINT64_C(0x2545F4914F6CDD1D) + step;
 	st.m = build(&r, &st.o);
 	if (!matches(st.m, &st.o))
@@ -609,19 +762,26 @@ run_step(uint64_t seed, uint64_t step)
 		fatal("out of memory");
 	memcpy(st.snap, st.m->m_data, st.snap_used);
 
-	switch (rnd(&r) % 2) {
+	switch (rnd(&r) % 3) {
 	case 0:
+		arm(inject);
 		op_point(&r, &st);
 		break;
-	default:
+	case 1:
+		arm(inject);
 		op_range(&r, &st);
 		break;
+	default:
+		op_inplace(&r, &st);
+		break;
 	}
+	disarm();
 
 	free(st.snap);
 	iv_free(&st.o);
 	sm_free(st.m);
 	free(st.buf);
+	return (alloc_calls);
 }
 
 static uint64_t
@@ -637,14 +797,27 @@ main(void)
 	const uint64_t steps = env_u64("SM_FUZZ_STEPS", 20000);
 	const uint64_t seed = env_u64("SM_FUZZ_SEED", 1);
 	const char *only = getenv("SM_FUZZ_STEP");
+	const uint64_t max_inject = env_u64("SM_FUZZ_MAX_INJECT", 64);
+	const sm_allocator_t hooks = { f_malloc, f_realloc, NULL };
+	uint64_t n_injected = 0;
 	uint64_t step;
 
+	sm_set_allocator(hooks);
 	if (only != NULL && *only != '\0') {
 		verbose = true;
-		run_step(seed, strtoull(only, NULL, 0));
+		(void)run_step(seed, strtoull(only, NULL, 0),
+		    env_u64("SM_FUZZ_FAIL_AT", 0));
 	} else {
-		for (step = 0; step < steps; step++)
-			run_step(seed, step);
+		for (step = 0; step < steps; step++) {
+			/* Learn the op's allocation count, then rerun the
+			 * same step failing each of those allocations. */
+			const uint64_t n = run_step(seed, step, 0);
+			uint64_t k;
+			for (k = 1; k <= n && k <= max_inject; k++) {
+				(void)run_step(seed, step, k);
+				n_injected++;
+			}
+		}
 	}
 	for (step = 0; step < NOPS; step++)
 		printf("  %-16s ok %10" PRIu64 "  failed %10" PRIu64 "\n",
@@ -654,6 +827,7 @@ main(void)
 		return (1);
 	}
 	printf("test_enospc_fuzz: ok (seed %" PRIu64 ", %" PRIu64
-	    " steps)\n", seed, only ? 1 : steps);
+	    " steps, %" PRIu64 " injected allocation failures)\n", seed,
+	    only ? 1 : steps, n_injected);
 	return (0);
 }
