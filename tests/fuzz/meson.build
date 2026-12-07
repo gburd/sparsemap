@@ -4,7 +4,7 @@
 # abort (no recovery), so libFuzzer saves the input that caused them.
 fuzz_args = ['-fsanitize=fuzzer,address,undefined',
   '-fno-sanitize-recover=all', '-g', '-O1']
-foreach name : ['fuzz_deserialize']
+foreach name : ['fuzz_deserialize', 'fuzz_ops']
   executable(name,
     name + '.c',
     '../../sm.c',
