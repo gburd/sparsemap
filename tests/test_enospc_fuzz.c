@@ -183,9 +183,23 @@ typedef struct {
 	char what[160];  /* the op, for a failure report */
 } step_t;
 
+/* Set by SM_FUZZ_STEP: dump the oracle and both byte images. */
+static bool verbose;
+
+static void
+dump_bytes(const char *tag, const uint8_t *p, size_t n)
+{
+	size_t i;
+	fprintf(stderr, "  %s (%zu bytes):", tag, n);
+	for (i = 0; i < n; i++)
+		fprintf(stderr, "%s%02x", i % 8 == 0 ? " " : "", p[i]);
+	fprintf(stderr, "\n");
+}
+
 static void
 violation(const step_t *st, const char *why)
 {
+	size_t i;
 	failures++;
 	if (failures <= 20)
 		fprintf(stderr,
@@ -193,6 +207,13 @@ violation(const step_t *st, const char *why)
 		    "intervals): %s: %s\n",
 		    st->seed, st->step, st->buf ? "wrapped" : "owned",
 		    st->spare, st->o.n, st->what, why);
+	if (!verbose)
+		return;
+	for (i = 0; i < st->o.n; i++)
+		fprintf(stderr, "  [%" PRIu64 ", %" PRIu64 ")\n", st->o.lo[i],
+		    st->o.hi[i]);
+	dump_bytes("before", st->snap, st->snap_used);
+	dump_bytes("after", st->m->m_data, st->m->m_data_used);
 }
 
 /* The call succeeded: the map must equal the oracle after the op. */
@@ -479,6 +500,7 @@ main(void)
 	uint64_t step;
 
 	if (only != NULL && *only != '\0') {
+		verbose = true;
 		run_step(seed, strtoull(only, NULL, 0));
 	} else {
 		for (step = 0; step < steps; step++)
