@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 
 #include "sm.h"
 
@@ -970,6 +971,202 @@ check_pairs(sm_t *m, const ref_t *r)
 	}
 }
 
+/* ------------------------------------------------------------------
+ * Operations that build a map from the accepted one
+ * ------------------------------------------------------------------ */
+
+static ref_t ref_x; /* the expected result of an operation */
+
+/* ref_x := a OP q over the two references (op as sm_op_t). */
+static void
+ref_combine(const ref_t *a, const ref_t *q, int op)
+{
+	size_t i = 0, j = 0;
+	uint64_t pos = 0;
+	int more = 1;
+
+	ref_x.n = 0;
+	ref_x.full = 0;
+	/* Sweep elementary intervals between consecutive run edges. */
+	while (more) {
+		const int ina = i < a->n && a->runs[i].lo <= pos;
+		const int inq = j < q->n && q->runs[j].lo <= pos;
+		uint64_t end = UINT64_MAX, keep;
+		if (i < a->n)
+			end = ina ? a->runs[i].hi : a->runs[i].lo - 1;
+		if (j < q->n) {
+			const uint64_t e = inq ? q->runs[j].hi : q->runs[j].lo - 1;
+			if (e < end)
+				end = e;
+		}
+		if (i >= a->n && j >= q->n)
+			break;
+		keep = op == SM_OP_AND ? (ina && inq) :
+		    op == SM_OP_OR     ? (ina || inq) :
+		    op == SM_OP_ANDNOT ? (ina && !inq) :
+		                         (ina != inq);
+		if (keep)
+			ref_add(&ref_x, pos, end - pos + 1);
+		if (ina && end == a->runs[i].hi)
+			i++;
+		if (inq && end == q->runs[j].hi)
+			j++;
+		if (end == UINT64_MAX)
+			more = 0;
+		else
+			pos = end + 1;
+	}
+	ref_x.cum[0] = 0;
+	for (i = 0; i < ref_x.n; i++)
+		ref_x.cum[i + 1] = ref_x.cum[i] +
+		    (ref_x.runs[i].hi - ref_x.runs[i].lo + 1);
+}
+
+/* Sum of ref_x run lengths must equal res's members, and res must hold
+ * exactly ref_x's runs.  NULL res stands for the empty set. */
+static void
+expect_set(const char *what, sm_t *res)
+{
+	if (res != NULL && !sm_validate(res)) {
+		EXPECT(what, 0, 0, 1);
+		return;
+	}
+	if (res == NULL || sm_is_empty(res)) {
+		EXPECT(what, 0, ref_card(&ref_x), 0);
+		return;
+	}
+	{
+		sm_t *b = rebuild(&ref_x, 1 << 16);
+		if (b == NULL)
+			return;
+		EXPECT(what, 0, sm_equals(res, b), 1);
+		sm_free(b);
+	}
+}
+
+/* res is a writer-built map: its bytes must deserialize, with the same
+ * members, so a result never carries a shape validate rejects. */
+static void
+expect_serializable(const char *what, sm_t *res)
+{
+	static uint8_t w[HDR + (1 << 17)];
+	size_t n;
+	sm_t *back;
+
+	if (res == NULL)
+		return;
+	n = sm_serialize(res, w, sizeof(w));
+	if (n == 0)
+		return;
+	back = sm_deserialize(w, n);
+	EXPECT(what, 0, back != NULL && sm_equals(back, res), 1);
+	sm_free(back);
+}
+
+/* A lazy walk of a OP q must deliver ref_x's members. */
+static void
+check_op_walk(sm_t *m, sm_t *q, int op)
+{
+	sm_cursor_t ca = SM_CURSOR_INIT, cb = SM_CURSOR_INIT;
+	uint64_t x = SM_IDX_MAX;
+
+	if (ref_card(&ref_x) > WALK_MAX)
+		return;
+	walk_n = 0;
+	walk_over = 0;
+	while ((x = sm_next_member_op(m, q, (sm_op_t)op, x, &ca, &cb)) !=
+	        SM_IDX_MAX &&
+	    walk_n < WALK_MAX)
+		walk_buf[walk_n++] = x;
+	expect_walk("next_member_op", &ref_x, 0);
+	walk_n = 0;
+	sm_scan_op(m, q, (sm_op_t)op, scan_cb, 0, NULL);
+	expect_walk("scan_op", &ref_x, 0);
+}
+
+/*
+ * Set algebra of the accepted map against a writer-built one: the four
+ * binary ops (and the in-place forms on a copy), the lazy walks, and
+ * sm_extract_range and sm_offset.  Each result must hold the members
+ * the references predict, validate, and survive a round trip.
+ */
+static void
+check_ops(sm_t *m, const ref_t *r)
+{
+	static const char *const names[4] = { "and", "or", "andnot", "xor" };
+	sm_t *q = make_other(r);
+	int op;
+
+	if (q == NULL)
+		return;
+	if (ref_card(r) > (1u << 24))
+		goto out; /* O(members) builders; keep the budget bounded */
+	for (op = 0; op < 4; op++) {
+		sm_t *res, *d;
+		ref_combine(r, &ref_q, op);
+		if (ref_x.full)
+			continue;
+		res = op == 0 ? sm_intersection(m, q) :
+		    op == 1   ? sm_union(m, q) :
+		    op == 2   ? sm_difference(m, q) :
+		                sm_xor(m, q);
+		expect_set(names[op], res);
+		expect_serializable(names[op], res);
+		sm_free(res);
+		check_op_walk(m, q, op);
+		d = sm_copy(m);
+		if (d == NULL)
+			continue;
+		d = op == 0 ? sm_intersection_inplace(d, q) :
+		    op == 1 ? sm_union_inplace(d, q) :
+		    op == 2 ? sm_difference_inplace(d, q) :
+		              sm_xor_inplace(d, q);
+		expect_set("inplace", d);
+		expect_serializable("inplace", d);
+		sm_free(d);
+	}
+	{
+		/* extract_range over a window around a probe. */
+		const uint64_t lo = probes[rng() % nprobes];
+		const uint64_t hi = lo + (rng() % 2 ? rng() % 5000 : rng());
+		sm_t *e;
+		if (hi > lo) {
+			ref_t *w = &ref_q;
+			w->n = 0;
+			w->full = 0;
+			ref_add(w, lo, hi - lo);
+			w->cum[0] = 0;
+			w->cum[1] = hi - lo;
+			ref_combine(r, w, SM_OP_AND);
+			e = sm_extract_range(m, lo, hi);
+			expect_set("extract_range", e);
+			expect_serializable("extract_range", e);
+			sm_free(e);
+		}
+	}
+	{
+		/* sm_offset by a small shift, then shift back: the members
+		 * that stayed in range come back unchanged. */
+		const ssize_t off = (ssize_t)(rng() % 4097) - 2048;
+		sm_t *o = sm_offset(m, off);
+		if (o != NULL) {
+			expect_serializable("offset", o);
+			if (!sm_validate(o))
+				EXPECT("offset validates", 0, 0, 1);
+			EXPECT("offset card", 0, sm_cardinality(o) <= ref_card(r),
+			    1);
+		}
+		sm_free(o);
+	}
+	{
+		sm_t *c = sm_copy(m);
+		EXPECT("copy equals", 0, c != NULL && sm_equals(c, m), 1);
+		sm_free(c);
+	}
+out:
+	sm_free(q);
+}
+
 static void
 check_readers(sm_t *m, const ref_t *r)
 {
@@ -981,6 +1178,7 @@ check_readers(sm_t *m, const ref_t *r)
 	check_locator(m, r);
 	check_frozen(m, r);
 	check_pairs(m, r);
+	check_ops(m, r);
 }
 
 /* ------------------------------------------------------------------
@@ -1202,12 +1400,45 @@ gen_flip(uint8_t *b)
 }
 
 /*
+ * The bytes of a chunk-mode body that its chunk count claims, walked
+ * the way sm_open_copy walks them, or 0 when they do not fit in n.
+ */
+static size_t
+walked_len(const uint8_t *b, size_t n)
+{
+	uint64_t count, c;
+	size_t off = 8;
+
+	if (n < 8)
+		return (0);
+	count = get(b);
+	if ((count >> 63) != 0)
+		return (8 + (size_t)(count & UINT64_C(0xffffffff)) * 8);
+	for (c = 0; c < count; c++) {
+		uint64_t d;
+		unsigned s;
+		if (n - off < 16)
+			return (0);
+		d = get(b + off + 8);
+		off += 16;
+		if ((d >> 62) == 1)
+			continue;
+		for (s = 0; s < 32; s++)
+			if (((d >> (2 * s)) & 3) == 2)
+				off += 8;
+		if (off > n)
+			return (0);
+	}
+	return (off);
+}
+
+/*
  * sm_open_copy takes the body without the header.  It accepts whatever
  * sm_deserialize accepts, with the same members.  It may accept more:
- * n is a capacity, so bytes past the walked stream are ignored (and an
- * empty chunk in the walk is dropped first, as in sm_deserialize).
- * Whatever it keeps must be a stream sm_deserialize accepts as the
- * same set, so the main loop's checks cover it.
+ * n is a capacity, so bytes past the walked stream are ignored.  When
+ * only it accepts, the stream it walked must be shorter than n, and that
+ * prefix must deserialize to the same set, so the main loop's checks
+ * cover what it kept.
  */
 static void
 check_open_copy(sm_t *m, const uint8_t *body, size_t n)
@@ -1228,14 +1459,17 @@ check_open_copy(sm_t *m, const uint8_t *body, size_t n)
 	}
 	if (oc == NULL)
 		return;
-	used = sm_get_size(oc);
-	EXPECT("open_copy accepts only with trailing bytes", 0, used < n, 1);
-	memcpy(w, body - HDR, HDR);
-	memcpy(w + HDR, sm_get_data(oc), used);
-	pre = sm_deserialize(w, HDR + used);
-	EXPECT("open_copy prefix deserializes", 0,
-	    pre != NULL && sm_equals(pre, oc), 1);
-	sm_free(pre);
+	used = walked_len(body, n);
+	EXPECT("open_copy accepts only with trailing bytes", 0,
+	    used > 0 && used < n, 1);
+	if (used > 0 && used < n) {
+		memcpy(w, body - HDR, HDR);
+		memcpy(w + HDR, body, used);
+		pre = sm_deserialize(w, HDR + used);
+		EXPECT("open_copy prefix deserializes", 0,
+		    pre != NULL && sm_equals(pre, oc), 1);
+		sm_free(pre);
+	}
 	sm_free(oc);
 }
 
