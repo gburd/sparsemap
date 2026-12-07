@@ -5,8 +5,8 @@
 //! `unionCardinality`/`intersectionCardinality`/`differenceCardinality(a,
 //! b)`, `rank(x)` (members < x), `select(n, true)` (?u64),
 //! `nextMember(x)` (smallest member >= x), `iterator().next()`; and
-//! against what its brief promises next: `serializedSize`,
-//! `serialize(slice)`, `deserialize(gpa, bytes)`.
+//! `serializedSize`, `serializeInto(slice)`, `deserialize(gpa, bytes)`
+//! and `fromSorted(gpa, members)`.
 //!
 //! The port is being written while this harness is, so every call is
 //! wired only when the port declares it (`@hasDecl`), and a row whose
@@ -31,7 +31,7 @@ pub fn Adapter(comptime mod: type) type {
             @hasDecl(SM, "intersectionCardinality") and @hasDecl(SM, "differenceCardinality");
         pub const has_setops = @hasDecl(SM, "unionOf") and @hasDecl(SM, "intersectionOf") and
             @hasDecl(SM, "differenceOf");
-        pub const has_serialize = @hasDecl(SM, "serialize") and @hasDecl(SM, "serializedSize") and
+        pub const has_serialize = @hasDecl(SM, "serializeInto") and @hasDecl(SM, "serializedSize") and
             (@hasDecl(mod, "deserialize") or @hasDecl(SM, "deserialize"));
         pub const has_clone = @hasDecl(SM, "clone");
         pub const locator = false;
@@ -132,9 +132,7 @@ pub fn Adapter(comptime mod: type) type {
         }
 
         pub fn serializeInto(self: *const Self, buf: []u8) usize {
-            const n = self.m.serializedSize();
-            _ = self.m.serialize(buf[0..n]) catch return 0;
-            return n;
+            return self.m.serializeInto(buf[0..self.m.serializedSize()]);
         }
 
         pub fn clone(self: *const Self) error{ OutOfMemory, BuildFailed }!Self {
