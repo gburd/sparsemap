@@ -25,6 +25,11 @@
  * median split (idx SM_IDX_MAX) of a one-member small-set map has no
  * split point and fails with errno 0, after the body has promoted the
  * map to chunk form in place.
+ *
+ * sm_add_many of two or more members into a buffer too small for the
+ * result returned false with errno untouched (one member goes through
+ * sm_add and did set ENOSPC), so a caller could not tell a full buffer
+ * from a failed allocation.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -183,6 +188,26 @@ split_median_single(void)
 	sm_free(other);
 }
 
+/* sm_add_many of members that need a second chunk, at exact fit. */
+static void
+add_many_full(void)
+{
+	static const uint64_t arr[] = { 100000, 100001, 300000 };
+	sm_t *m = sm_create(1024);
+	snap_t s;
+	bool ok;
+	int err;
+	sm_add_range(m, 5000, 9000);
+	m = sm_set_data_size(m, NULL, sm_get_size(m));
+	take(&s, m);
+	errno = 0;
+	ok = sm_add_many(m, arr, 3);
+	err = errno;
+	expect_unchanged("sm_add_many of 3 at exact fit", &s, m,
+	    ok ? 0 : SM_IDX_MAX, err);
+	sm_free(m);
+}
+
 int
 main(void)
 {
@@ -190,6 +215,7 @@ main(void)
 	add_past_small();
 	inplace_alloc_failure();
 	split_median_single();
+	add_many_full();
 	if (failures) {
 		fprintf(stderr, "test_enospc_unchanged: %d failures\n",
 		    failures);
