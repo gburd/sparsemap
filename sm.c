@@ -14130,10 +14130,12 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: idxs MUST be sorted ascending. */
+	/* Contract: idxs MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(idxs[q] >= idxs[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {
@@ -14217,10 +14219,12 @@ sm_select_many(const sm_t *map, const uint64_t *ks, uint64_t *out, size_t n)
 	}
 
 #ifdef SPARSEMAP_DIAGNOSTIC
-	/* Contract: ks MUST be sorted ascending. */
+	/* Contract: ks MUST be sorted ascending.  The check borrows the
+	 * query cursor q, which the answer loop below starts from. */
 	for (q = 1; q < n; q++) {
 		__sm_assert(ks[q] >= ks[q - 1]);
 	}
+	q = 0;
 #endif
 
 	if (__sm_is_small(map)) {
