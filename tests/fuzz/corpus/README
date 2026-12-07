@@ -1,0 +1,11 @@
+Seed corpora for the libFuzzer targets in tests/fuzz/.
+
+deserialize/  sm_serialize output of the shapes in tests/wire/shapes.txt
+              (those of at most 2 KiB), written by scripts/wire_corpus.sh.
+              tests/fuzz-corpus/ holds the older raw-body seeds; pass both.
+ops/          the 64 smallest units of a merged fuzz_ops campaign corpus.
+
+Regenerate deserialize/ with scripts/wire_corpus.sh WORKDIR, then copy
+WORKDIR/from-c/*.bin of at most 2 KiB.  Regenerate ops/ by merging a
+campaign corpus (fuzz_ops -merge=1 -max_len=384 NEW OLD) and keeping the
+smallest units.  Fuzz into a scratch directory, never into these.

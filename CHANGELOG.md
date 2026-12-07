@@ -5,6 +5,142 @@ Notable changes per release.  The Rust port keeps its own log in
 across the C library, the Rust crate and the Python binding, so a
 release exists even where one of them is functionally unchanged.
 
+## 5.10.0
+
+A correctness release, and the first with a native Zig port.  Every fix
+below is a bug in 5.9.0 and earlier, found by new tooling built for this
+release: a fuzzer that runs every mutating call under tight buffers and
+failing allocations, a generator that checks every reader against an
+independent decoder on every stream `sm_validate` accepts, two libFuzzer
+targets, a libcmc model check of the per-chunk code, and the Zig port's
+differential soak against this library.  Each fix has a test that fails
+on 5.9.0.
+
+No wire-format version change (still 2).  `sizeof(struct sparsemap)`,
+`sizeof(sm_cursor_t)` and every function signature are unchanged.
+
+### Fixed: data loss and wrong answers
+
+- **An in-place set operation turned an allocation failure into an empty
+  result.**  `sm_union_inplace`, `sm_intersection_inplace`,
+  `sm_difference_inplace` and `sm_xor_inplace` treated the NULL that a
+  failed allocation returns as "the result is empty": `dst` was cleared
+  and returned as a success.  They now return NULL and leave `dst`
+  unchanged.
+- **`sm_split` could leave members in both maps, or in neither.**  When
+  the split point fell inside an RLE run and either buffer was short,
+  `sm_split` stopped part way: it returned success with errno ENOSPC and
+  members in both maps, or returned ENOSPC after moving members, so a
+  caller that grew the buffer and retried split an already-changed map.
+  Both maps passed `sm_validate`.  `sm_split` is now all-or-nothing: it
+  completes, or it fails and both maps hold exactly what they held.  A
+  split at or past the end of a run whose chunk was wider than the run
+  also left an empty chunk behind (`sm_minimum` 0, `sm_validate` false).
+- **`sm_rank`, `sm_rank_many`, the locator's rank and `sm_scan` misplaced
+  bits after a reduced-capacity (NONE) slot.**  They skipped the slot
+  without counting its 64 positions, so every later bit of the chunk was
+  counted or delivered 64 positions too low, while `sm_contains`,
+  `sm_select` and the iterators placed it correctly.  The writer never
+  produces that shape, but `sm_validate` accepted it.
+- **`sm_get_size` read a freshly wrapped buffer's leftover bytes as
+  chunks.**  On an `sm_wrap` buffer that was never cleared,
+  `sm_statistics` could crash and `sm_serialized_size` followed by
+  `sm_cardinality` could report members that were never added.
+- **`sm_rank_many` and `sm_select_many` returned no answers in a
+  `SPARSEMAP_DIAGNOSTIC` build** (since 5.3.0): the sorted-input check
+  consumed the loop counter.
+
+### Fixed: a failed call now leaves the map unchanged
+
+sm.h promises that a mutating call that fails leaves the map as it was.
+These did not, though no member was lost:
+
+- `sm_add` (and `sm_assign`, `sm_add_grow`) could return ENOSPC after
+  turning an empty map into a small-set map, or after promoting a
+  small-set map to chunk form.
+- `sm_remove` (and `sm_pop_first`, `sm_pop_last`) could return ENOSPC
+  after demoting the map to small-set form.
+- `sm_add_many` returned false with errno 0, not ENOSPC, when two or more
+  members did not fit.
+
+sm.h now says that `sm_intersection_inplace` and `sm_difference_inplace`
+can grow and relocate `dst` and can fail, like `sm_union_inplace`;
+always assign their result.
+
+### Changed: `sm_validate` checks the form the writers produce
+
+`sm_validate` now rejects three shapes no current writer produces:
+
+- a MIXED payload word of all zeros or all ones;
+- a NONE slot below a data slot;
+- an RLE capacity that is not a positive multiple of 2048, or that is
+  larger than 0x7FFFF800.
+
+Writers through 5.2.0 left the first two, and the capacities, in files,
+and 5.8.5 wrote runs of up to 2^31 - 1 bits in one chunk.  On some of
+them the readers answered wrongly: `sm_maximum` and `sm_minimum`
+reported bits that are not members, and `sm_is_empty` disagreed with
+`sm_cardinality`.  On others `sm_union`, `sm_add` and `sm_offset` built
+invalid maps.
+
+`sm_open`, `sm_open_copy` and `sm_deserialize` rewrite those shapes into
+the current form when they load a stream, without changing any member.
+A census of 32,000 maps from each writer version from 4.0.0 to 5.9.0
+found no stream that 5.9.0 loads and 5.10.0 refuses; a few streams
+written before 5.6.0 that 5.9.0 refused now load.  A 5.8.5 run longer
+than 0x7FFFF800 bits is split, which needs 16 more bytes per split:
+`sm_open`, which works in the caller's buffer, fails with ENOSPC and
+leaves the buffer unchanged when that room is missing.  Use
+`sm_open_copy` for such a map.
+
+### Performance
+
+- `sm_union_cardinality`, `sm_intersection_cardinality`,
+  `sm_difference_cardinality` and `sm_xor_cardinality` count window by
+  window with popcount instead of decoding every member: two
+  10^6-member maps at density 1% went from 113 ms to 3.9 ms per pair.
+- The run iterator behind `sm_equals`, `sm_compare`, `sm_hash`, `sm_xor`,
+  `sm_overlap` and the subset tests decodes each word's runs with
+  count-trailing-zeros: `sm_equals` plus `sm_hash` of one such map went
+  from 168 ms to 73 ms.
+
+(Measured on a shared development host; treat as ratios.)
+
+### Added
+
+- **A native Zig port in `zig/`** (Zig 0.16, no dependencies, no C in
+  the library).  It has the C library's set semantics, reads and writes
+  wire format v2 in both byte orders, and keeps a sorted chunk index, so
+  contains, rank, select and successor are a binary search.  See
+  zig/README.md and zig/DESIGN.md.
+- `zig/interop/`: wire tests in both directions and a differential soak
+  of the Zig port against this library.  It found the `sm_split` and
+  reduced-capacity rank bugs above.
+- libFuzzer targets `tests/fuzz/fuzz_deserialize` and `fuzz_ops`
+  (`-Dfuzz=enabled`, needs clang), with seed corpora replayed by the
+  normal suite.
+- `tests/cmc/`: a libcmc model check of the per-chunk code (rank, select,
+  scan, contains, the descriptor helpers, word select, expand and encode,
+  set and unset, and reader agreement on every one-chunk map
+  `sm_validate` accepts), about 7.4 million states.
+- `scripts/wire_corpus.sh`: C, Zig, Rust and the RLE-free variant each
+  read every other's streams.
+- CI: a per-push job where the implementations check each other, and a
+  nightly workflow running the soak and the fuzzers for longer.
+- `bench/compare/`: one harness timing C sparsemap, the Zig port, zroar
+  and CRoaring on identical inputs, and `bench/zroar/REVIEW.md`, a review
+  of zroar 0.2608.1.
+
+### Tests
+
+- `test_enospc_fuzz` runs every mutating call under tight and caller
+  buffers and, per step, once for each allocation it makes with that
+  allocation failing; `test_enospc_unchanged` holds the minimized cases.
+- `test_reader_agree` generates streams from random descriptors and
+  checks every reader against an independent decoder.
+- `test_run_decompose`, `test_rank_none`, `test_split_enospc`,
+  `test_rle_capacity` and `test_batch_diag` cover the fixes above.
+
 ## 5.9.0
 
 A correctness and performance release.  It fixes every defect found by a
@@ -80,7 +216,7 @@ to 5.8.5 for every map 5.8.5 encoded correctly; see "Wire format" below.
 
 ### Performance
 
-Measured on EC2 c7i.metal-24xl (Xeon 8488C, Fedora 45, gcc 16, pinned
+Measured on a dedicated bare-metal x86-64 host (Xeon 8488C, Fedora 45, gcc 16, pinned
 to one core, three alternating rounds), against 5.8.5 with the same
 harness and data (a 10^8 universe, 9 shapes):
 

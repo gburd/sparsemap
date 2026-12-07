@@ -24,6 +24,12 @@
  * Property for ACCEPTED buffers: sm_cardinality() must equal an
  * sm_next_member() walk count.  We assert it on every buffer that
  * validate accepts here.
+ *
+ * Writers through 5.2.0 did leave a NONE below a data slot whose data
+ * still fit the reduced capacity (the readers agreed on it, but
+ * sm_offset shifted the NONE along and built an invalid map).
+ * sm_validate rejects every NONE below a data slot in memory, and the
+ * decode entry points rewrite it to ZEROS, which holds the same members.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -32,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 
 static int failures = 0;
 
@@ -209,6 +216,70 @@ main(void)
 			assert_card_equals_walk(m, "encoder-NONE");
 			sm_free(m);
 		}
+	}
+
+	/* A NONE below a data slot whose data fits the reduced capacity:
+	 * slot 0 NONE, slot 1 MIXED, slot 5 ONES (capacity 1984, highest
+	 * data slot 5).  In memory sm_validate rejects it.  Every decode
+	 * entry point turns slot 0 into ZEROS without changing a member,
+	 * and sm_offset of the result, which shifted the NONE along and
+	 * failed sm_validate, now builds a valid map. */
+	{
+		uint64_t w[4];
+		const uint64_t desc = ((uint64_t)1 << 0) | ((uint64_t)2 << 2) |
+		    ((uint64_t)3 << 10);
+		const uint64_t canon = ((uint64_t)2 << 2) | ((uint64_t)3 << 10);
+		uint8_t wire[16 + sizeof w];
+		uint32_t magic = 0x30316d73u;
+		sm_t *raw, *m, *d, opened;
+		uint64_t got;
+		long sh;
+		w[0] = 1;
+		w[1] = 4096;
+		w[2] = desc;
+		w[3] = 0xF0F0;
+		raw = sm_wrap((uint8_t *)w, sizeof w);
+		CHECK(raw != NULL, "sm_wrap failed");
+		raw->m_data_used = sizeof w;
+		CHECK(!sm_validate(raw), "NONE below data must not validate");
+		sm_free(raw);
+
+		m = sm_open_copy((const uint8_t *)w, sizeof w, 64);
+		memset(wire, 0, sizeof wire);
+		memcpy(wire, &magic, 4);
+		wire[4] = 2;
+		wire[5] = 1;
+		memcpy(wire + 16, w, sizeof w);
+		d = sm_deserialize(wire, sizeof wire);
+		memset(&opened, 0, sizeof opened);
+		sm_open(&opened, (uint8_t *)w, sizeof w);
+		CHECK(m != NULL && d != NULL, "NONE below data must load");
+		CHECK(sm_get_size(&opened) == sizeof w,
+		    "sm_open must keep the stream");
+		memcpy(&got, sm_get_data(&opened) + 16, 8);
+		CHECK(got == canon, "sm_open must rewrite NONE to ZEROS");
+		if (m != NULL && d != NULL) {
+			memcpy(&got, sm_get_data(m) + 16, 8);
+			CHECK(got == canon, "sm_open_copy must rewrite NONE");
+			CHECK(sm_equals(m, d) && sm_equals(m, &opened),
+			    "entry points disagree");
+			CHECK(sm_cardinality(m) == 8 + 64, "cardinality");
+			CHECK(sm_contains(m, 4096 + 64 + 4, NULL), "MIXED bit");
+			CHECK(sm_contains(m, 4096 + 5 * 64 + 63, NULL),
+			    "ONES slot");
+			assert_card_equals_walk(m, "NONE->ZEROS");
+			for (sh = -130; sh <= 130; sh++) {
+				sm_t *o = sm_offset(m, (ssize_t)sh);
+				CHECK(o != NULL && sm_validate(o),
+				    "sm_offset of a rewritten chunk must validate");
+				if (o != NULL)
+					CHECK(sm_cardinality(o) == 72,
+					    "sm_offset cardinality");
+				sm_free(o);
+			}
+		}
+		sm_free(m);
+		sm_free(d);
 	}
 
 	/* Round-trip: every map the library builds must re-validate true and

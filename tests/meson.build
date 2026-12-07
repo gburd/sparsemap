@@ -51,7 +51,8 @@ if get_option('b_coverage')
 endif
 
 foreach name : ['test_rle_standalone', 'test_heisenbug', 'test_empty_map', 'test_coverage', 'test_portability', 'test_large_index', 'test_validate', 'test_validate_descriptor', 'test_amplify', 'test_split_safety', 'test_null', 'test_smallset', 'test_offset_overflow', 'test_smallset_api', 'test_smallset_transitions', 'test_rle_transitions', 'test_equals_hash', 'test_add_range', 'test_cardinality_cache', 'test_add_many', 'test_add_many_owned', 'test_difference_align', 'test_open_short', 'test_setop_rle_sparse', 'test_misaligned_buffer', 'test_cursor_gap', 'test_remove_tail', 'test_select0', 'test_smallset_query', 'test_locator', 'test_rank_select_many', 'test_wire_endian', 'test_prev_cursor', 'test_op_iter', 'test_frozen', 'test_top_universe', 'test_long_runs', 'test_remove_between_runs',
-  'test_run_decompose', 'test_rank_none', 'test_split_enospc', 'test_reduced_capacity', 'test_empty_chunk', 'test_range_ops']
+  'test_run_decompose', 'test_rank_none', 'test_split_enospc', 'test_reduced_capacity', 'test_empty_chunk', 'test_range_ops',
+  'test_enospc_fuzz', 'test_enospc_unchanged', 'test_reader_agree', 'test_rle_capacity']
   exe = executable(name,
     name + '.c',
     dependencies : libsparsemap_dep,
@@ -75,6 +76,16 @@ test_desc_popcount = executable('test_desc_popcount',
   c_args : test_defines + ['-Wno-unused-function'],
 )
 test('test_desc_popcount', test_desc_popcount, timeout : 300)
+
+# The batched queries in a SPARSEMAP_DIAGNOSTIC build: like
+# test_desc_popcount, this compiles its own copy of ../sm.c (with the
+# diagnostic checks on), so every build of the suite covers that code.
+test_batch_diag = executable('test_batch_diag',
+  'test_batch_diag.c',
+  include_directories : inc,
+  c_args : test_defines + ['-Wno-unused-function'],
+)
+test('test_batch_diag', test_batch_diag, timeout : 60)
 if host_machine.cpu_family() == 'x86_64' and cc.has_argument('-mbmi2')
   test_desc_popcount_bmi2 = executable('test_desc_popcount_bmi2',
     'test_desc_popcount.c',
@@ -158,31 +169,8 @@ executable('sparsemap_soak',
   build_by_default : false,
 )
 
-# libFuzzer harness for the deserialization path.  Requires clang
-# with -fsanitize=fuzzer support.  Disabled by default; enable with
-#   meson setup builddir-fuzz -Dfuzz=enabled
-fuzz_opt = get_option('fuzz')
-if fuzz_opt.allowed()
-  if cc.get_id() != 'clang'
-    if fuzz_opt.enabled()
-      error('fuzz requires clang (-fsanitize=fuzzer is clang-only)')
-    endif
-  else
-    fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-g', '-O1']
-    executable('fuzz_deserialize',
-      'fuzz_deserialize.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
-    # Mutating harness: reaches the write paths fuzz_deserialize cannot.
-    executable('fuzz_mutate',
-      'fuzz_mutate.c',
-      dependencies : libsparsemap_dep,
-      c_args : fuzz_args,
-      link_args : fuzz_args,
-      build_by_default : true,
-    )
-  endif
-endif
+# libFuzzer targets and their corpus replay (tests/fuzz/).  The replay
+# drivers build with any compiler and run in the suite; the libFuzzer
+# builds need clang and -Dfuzz=enabled:
+#   CC=clang meson setup builddir-fuzz -Dfuzz=enabled
+subdir('fuzz')

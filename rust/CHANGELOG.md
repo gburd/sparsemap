@@ -4,6 +4,28 @@ All notable changes to the Rust `sparsemap` crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com), and
 the crate follows [SemVer](https://semver.org).
 
+## [5.10.0] - 2026-12-07
+
+Matches the C library at 5.10.0.  Wire format unchanged (version 2);
+`to_bytes` output is byte-identical to 5.9.0.
+
+### Fixed
+
+- A run of 2^32 windows (2^43 bits) or more kept its window count in a
+  `u32` and wrapped.  `from_bytes` rejected the valid C stream for
+  `sm_add_range(m, 0, 1 << 43)` as corrupt (in a debug build it
+  panicked), and the union of two 2^31-window runs came out empty.  Run
+  lengths are now `u64`.
+
+### Not affected
+
+The C library's 5.10.0 fixes are in code the crate does not share: it
+decodes a chunk by expanding each slot to its word, so it already
+placed bits after a reduced-capacity (NONE) slot correctly, decoded a
+MIXED word of 0 or all ones and an RLE capacity that is not a multiple
+of 2048 to the right members, and it has no caller buffers that can run
+out of room.  The embedded C source and C tests are synced to 5.10.0.
+
 ## [5.9.0] - 2026-11-18
 
 Matches the C library at 5.9.0.  Wire format unchanged (version 2);

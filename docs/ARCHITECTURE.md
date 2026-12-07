@@ -31,7 +31,9 @@ The descriptor word holds 2-bit flags for up to 32 bit vectors:
 | `01` | unused (reduces chunk capacity)      | no                             |
 
 Only the *mixed* vectors are stored after the descriptor, in the
-order they appear.  An all-zeros chunk takes 8 bytes (descriptor
+order they appear.  A mixed vector holds both a set and an unset bit;
+an all-zeros or all-ones vector is written as its flag.  An unused
+(`01`) flag only appears above the highest `11` or `10` flag.  An all-zeros chunk takes 8 bytes (descriptor
 only); an all-ones chunk also takes 8 bytes.  A fully mixed chunk
 takes 8 + 32×8 = 264 bytes for 2048 bits — about 1 byte of metadata
 per 8 bits of payload.
@@ -47,7 +49,9 @@ starting at index 0 within the chunk:
   bits 30:0    = run length    (max ~2 billion bits)
 ```
 
-Bits `[0, length)` are set; bits `[length, capacity)` are unset.  RLE
+Bits `[0, length)` are set; bits `[length, capacity)` are unset.  The
+capacity is a positive multiple of 2048 no larger than 0x7FFFF800, so
+a run longer than that is written as several RLE chunks.  RLE
 chunks store no bit vectors after the descriptor — they are 8 bytes
 total regardless of capacity.
 
@@ -148,6 +152,15 @@ cardinality at offset 8 is a hint the reader does not use.
 
 `sm_open()` and `sm_open_copy()` take the raw body without the
 header, so they have no flag to consult and read host order only.
+
+Writers through 5.2.0 also left mixed vectors of all zeros or all
+ones, unused flags below data, and RLE capacities that are not a
+multiple of 2048, and 5.8.5 wrote runs of up to 2^31 - 1 bits in one
+chunk.  `sm_validate()` rejects those shapes, and `sm_deserialize()`,
+`sm_open_copy()` and `sm_open()` rewrite them to the form above before
+validating, without changing a member.  Splitting a long run adds 16
+bytes; `sm_open()` fails with ENOSPC, leaving the buffer unchanged,
+when the caller's buffer has no room for it.
 
 The C and Rust implementations are not required to produce
 byte-identical streams, only mutually readable ones on a host of a
