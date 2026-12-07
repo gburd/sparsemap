@@ -409,7 +409,7 @@ test_sparse_only_contract(void)
 	 * sparse chunk: the stream is either accepted as a well-formed sparse
 	 * map (validates + round-trips) or rejected on structural grounds --
 	 * never a crash, over-read, or half-parsed map.  Whatever
-	 * sm_open_copy returns, sm_validate agrees with it. */
+	 * sm_open_copy returns, sm_validate accepts it. */
 	{
 		uint8_t wire[24];
 
@@ -438,8 +438,11 @@ test_sparse_only_contract(void)
 				sm_free(o);
 		}
 
-		/* A same-bytes wrapped copy: whatever sm_validate says must match
-		 * what sm_open re-derives (self-consistency), and there is no
+		/* A same-bytes wrapped copy: sm_open_copy accepts whatever
+		 * sm_validate accepts, and what it returns validates.  It may
+		 * accept more: the decode entry points rewrite older shapes
+		 * sm_validate rejects in memory (here the two MIXED slots read
+		 * zero payload words, which become ZEROS).  There is no
 		 * over-read on the tight buffer (enforced by ASan/valgrind). */
 		craft_top01_wire(wire, 0, 1000, 2048);
 		{
@@ -451,9 +454,11 @@ test_sparse_only_contract(void)
 			int v = sm_validate(w);
 			/* open_copy on the same bytes must agree with validate. */
 			sm_t *o = sm_open_copy(wire, sizeof(wire), 64);
-			CHECK((o != NULL) == (v != 0));
-			if (o)
+			CHECK(o != NULL || v == 0);
+			if (o) {
+				CHECK(sm_validate(o));
 				sm_free(o);
+			}
 			sm_free(w);
 		}
 	}
