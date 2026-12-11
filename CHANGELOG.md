@@ -95,16 +95,37 @@ leaves the buffer unchanged when that room is missing.  Use
 
 ### Performance
 
-- `sm_union_cardinality`, `sm_intersection_cardinality`,
-  `sm_difference_cardinality` and `sm_xor_cardinality` count window by
-  window with popcount instead of decoding every member: two
-  10^6-member maps at density 1% went from 113 ms to 3.9 ms per pair.
+Measured on a dedicated bare-metal x86-64 host (Xeon 8488C, Amazon
+Linux 2023, gcc 11.5 -O3 -march=native, pinned to one core, frequency
+fixed, three alternating rounds), 5.9.0 against 5.10.0 on the same maps:
+
+| operation, two 10^6-member maps at density 1% in a 10^8 universe | 5.9.0 | 5.10.0 |
+|---|---|---|
+| `sm_union_cardinality` | 170 ms | 2.1 ms (82x) |
+| `sm_intersection_cardinality` | 170 ms | 2.1 ms (82x) |
+| `sm_difference_cardinality`, `sm_xor_cardinality` | 171 ms | 2.1 ms (83x) |
+| `sm_union_cardinality`, 10^7 members at 10% | 629 ms | 5.8 ms (109x) |
+| `sm_equals` plus `sm_hash` of one map | 252 ms | 81 ms (3.1x) |
+
+- The fused cardinalities count window by window with popcount instead
+  of decoding every member.
 - The run iterator behind `sm_equals`, `sm_compare`, `sm_hash`, `sm_xor`,
   `sm_overlap` and the subset tests decodes each word's runs with
-  count-trailing-zeros: `sm_equals` plus `sm_hash` of one such map went
-  from 168 ms to 73 ms.
+  count-trailing-zeros instead of one bit at a time.
 
-(Measured on a shared development host; treat as ratios.)
+bench/compare/REPORT-5.10.0.md has the full comparison of C sparsemap, the Zig
+port, zroar and CRoaring from the same host.  In short: without its
+locator C sparsemap answers a random contains, rank or select by
+walking its chunk stream, so on large maps it is slower than the three
+indexed implementations by orders of magnitude; with the locator it is
+close: its select is the fastest of the four (0.7x to 1.0x the best),
+its contains and rank are 1.1x to 4.6x the best, and its successor
+query 2.3x to 5.4x.  The Zig port's point queries match or beat zroar
+and CRoaring on most data sets, and it is the fastest at rank and
+successor (zroar offers neither).  zroar is fastest at opening a stored buffer, at
+iteration and at random inserts.  On run-heavy and clustered data
+sparsemap is the smallest of the four; on uniform sparse data zroar
+and CRoaring are about 2.8x smaller.
 
 ### Added
 
@@ -138,6 +159,10 @@ leaves the buffer unchanged when that room is missing.  Use
   allocation failing; `test_enospc_unchanged` holds the minimized cases.
 - `test_reader_agree` generates streams from random descriptors and
   checks every reader against an independent decoder.
+- `test_alloc_fail` fails each allocation of the operations that build a
+  new map (the set operations, `sm_offset`, `sm_extract_range`, the
+  constructors, `sm_freeze` and `sm_thaw`, `sm_locator_build`) and
+  checks that the inputs are unchanged and nothing leaks.
 - `test_run_decompose`, `test_rank_none`, `test_split_enospc`,
   `test_rle_capacity` and `test_batch_diag` cover the fixes above.
 
