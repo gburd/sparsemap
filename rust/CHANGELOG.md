@@ -4,14 +4,20 @@ All notable changes to the Rust `sparsemap` crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com), and
 the crate follows [SemVer](https://semver.org).
 
-## [Unreleased]
+## [5.11.0] - 2026-12-14
+
+Matches the C library at 5.11.0.  Wire format unchanged (version 2);
+`to_bytes` output is byte-identical to 5.10.0.
 
 ### Changed
 
 - `from_bytes` reads a C small-set body of up to 64 words (4096 bits),
-  up from 16.  The C library writes them for sets below 4096 from the
-  next release on.  The encoder is unchanged: `to_bytes` still writes
-  chunk mode only.
+  up from 16.  The C library writes them for sets below 4096 from 5.11.0
+  on, so 5.10.0 of this crate refuses such maps.  The encoder is
+  unchanged: `to_bytes` still writes chunk mode only.
+- Dev-dependencies: criterion 0.8 (benches) and, in the Python binding,
+  pyo3 0.30.  The crate itself still has no dependencies by default and
+  keeps its MSRV of 1.77.
 
 ## [5.10.0] - 2026-12-07
 
