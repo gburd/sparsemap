@@ -243,10 +243,78 @@ remove_full(void)
 	sm_free(m);
 }
 
+/* sm_add into an exact-fit sm_offset result whose chunk has NONE slots:
+ * widening the chunk rewrites its descriptor, so the add must find no
+ * room before it widens. */
+static void
+add_reduced_capacity_full(void)
+{
+	sm_t *src = sm_create(0);
+	sm_t *m;
+	snap_t s;
+	uint64_t rc;
+	int err;
+	sm_add_grow(&src, 1069);
+	m = sm_offset(src, -490);
+	sm_free(src);
+	m = sm_set_data_size(m, NULL, sm_get_size(m));
+	take(&s, m);
+	errno = 0;
+	rc = sm_add(m, 960);
+	err = errno;
+	expect_unchanged("sm_add(960) into an exact-fit sm_offset result", &s,
+	    m, rc, err);
+	sm_free(m);
+}
+
+/* sm_add that fails for room after its chunk could merge with the
+ * neighbour into a run: the failed add must not merge.  The body is a
+ * set-op result the review fuzzer found, little-endian words. */
+static void
+add_then_coalesce_full(void)
+{
+	static const uint64_t body[] = {
+		UINT64_C(0x0000000000000004), UINT64_C(0x0000000000000000), UINT64_C(0x8000000a0282a8aa),
+		UINT64_C(0xff00100000000800), UINT64_C(0x0000000000000fff), UINT64_C(0x0000000000000004),
+		UINT64_C(0x0000000800000004), UINT64_C(0x0000000000200000), UINT64_C(0x0000000000000002),
+		UINT64_C(0x0000000000000004), UINT64_C(0x0021000000000001), UINT64_C(0x0000000000000002),
+		UINT64_C(0x0000040000000000), UINT64_C(0x0000000000000100), UINT64_C(0x0000000080000000),
+		UINT64_C(0xfffffffffffffffc), UINT64_C(0x0000000000000800), UINT64_C(0xffffffffffffffff),
+		UINT64_C(0x0000000000001000), UINT64_C(0x0000000000000bff), UINT64_C(0x07ffffffffffffff),
+		UINT64_C(0x0000000000004800), UINT64_C(0x0000200000000000), UINT64_C(0x0000004000000000),
+	};
+	uint8_t bytes[sizeof(body)];
+	sm_t *m;
+	snap_t s;
+	uint64_t rc;
+	int err;
+	size_t i;
+	for (i = 0; i < sizeof(body) / 8; i++) {
+		int b;
+		for (b = 0; b < 8; b++)
+			bytes[i * 8 + (size_t)b] = (uint8_t)(body[i] >> (8 * b));
+	}
+	m = sm_open_copy(bytes, sizeof(bytes), 0);
+	if (m == NULL) {
+		fprintf(stderr, "add_then_coalesce_full: body rejected\n");
+		failures++;
+		return;
+	}
+	take(&s, m);
+	errno = 0;
+	rc = sm_add(m, 4480);
+	err = errno;
+	expect_unchanged("sm_add(4480) next to a run at exact fit", &s, m, rc,
+	    err);
+	sm_free(m);
+}
+
 int
 main(void)
 {
 	add_into_empty();
+	add_reduced_capacity_full();
+	add_then_coalesce_full();
 	add_past_small();
 	inplace_alloc_failure();
 	split_median_single();

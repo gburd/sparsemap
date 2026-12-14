@@ -5909,6 +5909,10 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 		 * inside, at, or past the run correctly.
 		 */
 		__sm_assert(__sm_chunk_is_rle(&chunk) == false);
+		/* Widening rewrites the descriptor in place, so make sure the
+		 * payload word the add below may need fits first: an ENOSPC
+		 * after the rewrite would leave the map changed. */
+		SM_ENOUGH_SPACE(sizeof(__sm_bitvec_t));
 		__sm_chunk_increase_capacity(&chunk, SM_CHUNK_MAX_CAPACITY);
 		capacity = __sm_chunk_get_capacity(&chunk);
 	}
@@ -6033,12 +6037,11 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 	}
 
 	ret_idx = __sparsemap_add(map, idx, p, offset, NULL);
-	if (ret_idx != idx) {
-		goto done;
-	}
 
 done:;
-	if (coalesce) {
+	/* A set that failed (ENOSPC) left the map as it was; merging its
+	 * chunks now would change the bytes behind a failure. */
+	if (coalesce && ret_idx != SM_IDX_MAX) {
 		__sm_coalesce_chunk(map, &chunk, offset, start, p, idx, true,
 		    left_hint);
 	}
