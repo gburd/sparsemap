@@ -805,6 +805,9 @@ test_api_split(const MunitParameter params[], void *data)
     assert_true(sm_cardinality(&portion) == amt - rank);
     sm_t *merged = sm_union(current, &portion);
     assert_ptr_not_null(merged);
+    /* The union is sized exactly; the next split needs room. */
+    merged = sm_set_data_size(merged, NULL, sm_get_capacity(merged) + 256);
+    assert_ptr_not_null(merged);
     if (current != map) free(current);
     current = merged;
   }

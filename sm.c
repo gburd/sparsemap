@@ -2518,13 +2518,15 @@ __sm_cursor_reset(sm_cursor_t *c)
 
 #define SM_SMALL_FLAG   ((uint64_t)1 << 63)
 #define SM_SMALL_WMASK  (((uint64_t)1 << 32) - 1)
-/* Hard span cap: at 16 words the small form is at most 8 + 16*8 = 136
- * bytes.  It is preferred over the chunk form whenever it is not larger
- * and fits in place; in a tightly-sized buffer a growth-to-shrink is
- * skipped, so the small form can occasionally sit up to one word larger
- * than the chunk equivalent.  Above this cap the map is always in chunk
- * mode. */
-#define SM_SMALL_MAX_WORDS 16u
+/* Hard span cap: at 64 words (4096 bits, two chunk windows) the small
+ * form is at most 8 + 64*8 = 520 bytes, the size of a Bitmapset with the
+ * same largest member.  It is preferred over the chunk form whenever it
+ * is not larger and fits in place; in a tightly-sized buffer a
+ * growth-to-shrink is skipped, so the small form can occasionally sit up
+ * to one word larger than the chunk equivalent.  Above this cap the map
+ * is always in chunk mode.  Readers through 5.10 refuse a small body of
+ * more than 16 words. */
+#define SM_SMALL_MAX_WORDS 64u
 #define SM_SMALL_MAX_BITS  (SM_SMALL_MAX_WORDS * 64u)
 
 static inline bool
@@ -4097,8 +4099,9 @@ sm_create(size_t size)
 	size_t padding;
 	sm_t *map;
 
-	if (size == 0) {
-		size = 1024;
+	/* Size 0 is the empty map: just the 8-byte header. */
+	if (size < SM_SIZEOF_OVERHEAD) {
+		size = SM_SIZEOF_OVERHEAD;
 	}
 
 	/* Round up to an 8-byte boundary so the data region we allocate
@@ -4114,15 +4117,13 @@ sm_create(size_t size)
 
 	map = (sm_t *)__sm_alloc_zero(total_size);
 	if (map) {
-		uint8_t *data = (uint8_t *)(((uintptr_t)map + sizeof(sm_t)) &
+		/* The block is already zeroed, which is the empty map, so set
+		 * the fields directly rather than through sm_init, whose
+		 * sm_clear would zero the buffer a second time. */
+		map->m_data = (uint8_t *)(((uintptr_t)map + sizeof(sm_t)) &
 		    ~(uintptr_t)7);
-		sm_init(map, data, size);
-		/*
-		 * sm_init tags the map as SM_WRAPPED (caller-supplied
-		 * buffer); override here because the buffer is contiguous with the
-		 * struct and we own both.
-		 */
-		__sm_set_kind(map, SM_OWNED_CONTIGUOUS);
+		map->m_data_used = SM_SIZEOF_OVERHEAD;
+		__sm_set_cap_kind(map, size, SM_OWNED_CONTIGUOUS);
 		__sm_when_diag(
 		    { __sm_assert(IS_8_BYTE_ALIGNED(map->m_data)); });
 	}
@@ -4168,29 +4169,17 @@ sm_free(sm_t *map)
 sm_t *
 sm_owned_copy(const sm_t *map)
 {
-	size_t cap;
-	sm_t *out;
 	if (map == NULL) {
 		return (NULL);
 	}
-	cap = sm_get_capacity(map);
-	out = sm_create(cap);
-	if (out == NULL) {
-		return (NULL);
-	}
-	out->m_data_used = map->m_data_used;
-	/* m_capacity is already cap; lineage is SM_OWNED_CONTIGUOUS. */
-	if (cap > 0 && map->m_data != NULL) {
-		memcpy(out->m_data, map->m_data, cap);
-	}
-	return (out);
+	return (sm_copy(map));
 }
 
 /**
  * @brief Creates a copy of the given sparse map.
  *
- * This function duplicates the provided sparse map, allocating a new sparse
- * map instance with the same capacity and copying over the used data.
+ * This function duplicates the provided sparse map into a new map sized
+ * to hold exactly its used bytes.
  *
  * @param[in] other The sparse map to be copied.
  * @return A pointer to the newly created sparse map that is a copy of the input,
@@ -4199,20 +4188,28 @@ sm_owned_copy(const sm_t *map)
 sm_t *
 sm_copy(const sm_t *other)
 {
-	size_t cap;
+	size_t used;
 	sm_t *map;
 	if (other == NULL) {
 		errno = EINVAL;
 		return (NULL);
 	}
-	cap = sm_get_capacity(other);
-	map = sparsemap(cap);
-	if (map) {
-		__sm_set_cap_kind(map, cap, SM_OWNED_CONTIGUOUS);
-		map->m_data_used = other->m_data_used;
-		if (cap > 0) {
-			memcpy(map->m_data, other->m_data, cap);
-		}
+	/* The copy has the source's capacity, so it can absorb the same
+	 * mutations, but only the bytes in use (as sm_get_size counts them,
+	 * without storing that count into the const source) are copied; the
+	 * rest of the fresh block is already zero.  A map with fewer used
+	 * bytes than the header (a fresh sm_wrap, a buffer under 8 bytes)
+	 * is empty, and so is the zeroed copy. */
+	used = 0;
+	if (__sm_cap(other) >= SM_SIZEOF_OVERHEAD &&
+	    other->m_data_used >= SM_SIZEOF_OVERHEAD) {
+		used = __sm_is_small(other) ? other->m_data_used
+		                            : __sm_get_size_impl(other);
+	}
+	map = sm_create(__sm_cap(other) > used ? __sm_cap(other) : used);
+	if (map != NULL && used >= SM_SIZEOF_OVERHEAD) {
+		memcpy(map->m_data, other->m_data, used);
+		map->m_data_used = used;
 	}
 	return (map);
 }
@@ -4926,6 +4923,24 @@ sm_set_data_size(sm_t *map, uint8_t *data, const size_t size)
 	return (NULL);
 }
 
+/*
+ * Shrink a map the library just built (sm_union, sm_copy and the rest
+ * reserve their worst case) to exactly its used bytes, so a result
+ * costs what it holds.  A failed shrink keeps the larger block, which
+ * is still a valid map.
+ */
+static sm_t *
+__sm_fit(sm_t *map)
+{
+	sm_t *m;
+	if (map == NULL || __sm_kind(map) != SM_OWNED_CONTIGUOUS ||
+	    map->m_data_used >= __sm_cap(map)) {
+		return (map);
+	}
+	m = sm_set_data_size(map, NULL, map->m_data_used);
+	return (m != NULL ? m : map);
+}
+
 /* -------------------------------------------------------------------
  * Small-set <-> chunk transitions
  * ------------------------------------------------------------------- */
@@ -4980,52 +4995,79 @@ __sm_small_is_run_from_zero(const sm_t *map, uint64_t *run_len_out)
 	return (len > 0);
 }
 
+static bool __sm_promote(sm_t *map);
+
 /*
- * Byte footprint the single low chunk would occupy for the bits
- * currently held in a small-mode map.  The RLE build has THREE candidate
- * chunk-mode encodings for a set whose max index is below one chunk's
- * 2048-bit window; this returns the cheapest:
- *
- *   sparse chunk  = 8 (count) + 8 (start) + 8 (descriptor)
- *                 + 8 per 64-bit word that is neither all-zero (a ZEROS
- *                   slot, not stored) nor all-one (a ONES slot, not
- *                   stored) -- i.e. one payload word per MIXED word;
- *   RLE chunk     = 8 (count) + 8 (start) + 8 (descriptor) = 24, with no
- *                   payload, but ONLY when the bits form a single run
- *                   from bit 0 (an RLE chunk encodes [start, start+len)).
- *
- * A dense-but-not-word-aligned run such as {0..1000} is 32 bytes sparse
- * (word 15 is MIXED, so its payload word is stored) but 24 bytes as an
- * RLE chunk; the RLE-aware minimum makes __sm_promote pick the 24-byte
- * form.  A word-aligned all-ones run such as {0..1023} is already 24
- * bytes sparse (every word is a ONES slot), so RLE ties and either form
- * is chosen.  A sparse scatter such as {0,5,70} has no run to compress,
- * so only the sparse cost applies and the flat small form usually wins.
+ * Bytes a scratch map needs to promote any small form: the small body
+ * itself (header plus SM_SMALL_MAX_WORDS words) or, larger, its chunk
+ * form at its largest while the members are added (two chunks of a
+ * start, a descriptor and 32 payload words each, behind the header),
+ * plus the SM_ENOUGH_SPACE slack an insert keeps.
+ */
+#define SM_PROMOTE_SCRATCH                                              \
+	(SM_SIZEOF_OVERHEAD +                                           \
+	    2 * (SM_SIZEOF_OVERHEAD +                                   \
+	        (SM_FLAGS_PER_INDEX + 1) * sizeof(__sm_bitvec_t)) +     \
+	    SM_SIZEOF_OVERHEAD)
+
+/*
+ * Byte footprint of the chunk form __sm_promote would turn a small-mode
+ * map into.  Promote has two outcomes: one descriptor-only RLE chunk
+ * when the set is a single run from bit 0 that ends mid-word (24
+ * bytes, cheaper than the sparse chunk with its MIXED tail word), or
+ * the stream that adding each member in ascending order builds.  That
+ * stream is one sparse chunk per 2048-bit window that holds a member,
+ * except when the set opens with a run across a word boundary: the
+ * adds' coalescing then decides how the run is laid down, which has no
+ * simple closed form, so that case is measured by promoting a copy.
  */
 static size_t
 __sm_small_chunk_bytes(const sm_t *map)
 {
-	const __sm_bitvec_unaligned_t *w = __sm_small_words(map);
+	SM_ALIGNAS(__sm_bitvec_t) uint8_t buf[SM_PROMOTE_SCRATCH];
+	const __sm_bitvec_unaligned_t *sw = __sm_small_words(map);
 	const size_t n = __sm_small_nwords(map);
-	size_t mixed = 0;
 	uint64_t run_len = 0;
-	const size_t sparse_base = SM_SIZEOF_OVERHEAD + SM_SIZEOF_OVERHEAD +
-	    sizeof(__sm_bitvec_t);
-	size_t sparse;
-	size_t i;
-	for (i = 0; i < n; i++) {
-		if (w[i] != 0 && w[i] != ~(uint64_t)0) {
-			mixed++;
+	size_t bytes = SM_SIZEOF_OVERHEAD;
+	size_t lo;
+	/* The whole set one run from bit 0 that ends mid-word: one RLE
+	 * chunk, as __sm_promote takes it. */
+	if ((sw[0] & 1u) != 0 && __sm_small_is_run_from_zero(map, &run_len) &&
+	    run_len % 64 != 0) {
+		return (SM_SIZEOF_OVERHEAD + SM_SIZEOF_OVERHEAD +
+		    sizeof(__sm_bitvec_t));
+	}
+	/* A set opening with a run that crosses a word boundary is laid down
+	 * by the adds' coalescing, which has no simple closed form: promote
+	 * a copy and measure it. */
+	if (n > 1 && sw[0] == ~(uint64_t)0 && (sw[1] & 1u) != 0) {
+		sm_t scratch;
+		memcpy(buf, map->m_data, map->m_data_used);
+		scratch.m_data = buf;
+		scratch.m_data_used = map->m_data_used;
+		__sm_set_cap_kind(&scratch, sizeof(buf), SM_WRAPPED);
+		return (__sm_promote(&scratch) ? scratch.m_data_used : SIZE_MAX);
+	}
+	/* Otherwise every 2048-bit window holding a member is one sparse
+	 * chunk: a start, a descriptor, and a payload word per MIXED word
+	 * (a full word is a ONES flag, an empty one a ZEROS flag). */
+	for (lo = 0; lo < n; lo += SM_FLAGS_PER_INDEX) {
+		const size_t hi = lo + SM_FLAGS_PER_INDEX < n
+		    ? lo + SM_FLAGS_PER_INDEX
+		    : n;
+		size_t mixed = 0;
+		bool any = false;
+		size_t i;
+		for (i = lo; i < hi; i++) {
+			any = any || sw[i] != 0;
+			mixed += sw[i] != 0 && sw[i] != ~(uint64_t)0;
+		}
+		if (any) {
+			bytes += SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t) +
+			    mixed * sizeof(__sm_bitvec_t);
 		}
 	}
-	sparse = sparse_base + mixed * sizeof(__sm_bitvec_t);
-	if (__sm_small_is_run_from_zero(map, &run_len) &&
-	    run_len <= (uint64_t)SM_CHUNK_RLE_MAX_LENGTH) {
-		const size_t rle = SM_SIZEOF_OVERHEAD + SM_SIZEOF_OVERHEAD +
-		    sizeof(__sm_bitvec_t);
-		return (rle < sparse ? rle : sparse);
-	}
-	return (sparse);
+	return (bytes);
 }
 
 /* Byte footprint of a small map's own stored form. */
@@ -5052,6 +5094,41 @@ __sm_small_is_better(uint64_t maxbit, size_t small_bytes, size_t chunk_bytes)
 }
 
 /*
+ * After a point add or remove touched word `w` of small map `map`,
+ * restore the invariant that a small map is never larger than its chunk
+ * form (promoting when the chunk form is strictly smaller; it then
+ * always fits).  `grew` says the word count rose.
+ *
+ * The full comparison runs only when it can change the answer.  Before
+ * the op the small form was no larger.  The small form changes size only
+ * when the word count changes, and the chunk form shrinks only when the
+ * touched word turns into a full word (a ONES flag replaces a payload
+ * word), an empty one (a ZEROS flag does), or the low end of a run from
+ * bit 0 (one RLE chunk holds the set).  All three leave the touched word
+ * a low mask, (x & (x + 1)) == 0, and a shrinking word count leaves it
+ * empty, so any other outcome keeps the old answer.
+ */
+static void
+__sm_small_settle(sm_t *map, size_t w, bool grew)
+{
+	if (!grew && w < __sm_small_nwords(map)) {
+		const uint64_t x = __sm_small_words(map)[w];
+		if ((x & (x + 1)) != 0) {
+			return;
+		}
+	}
+	/* A small form of at most 24 bytes (one or two words) is never
+	 * larger than a chunk form, whose smallest is 24 bytes. */
+	if (__sm_small_nwords(map) <= 2) {
+		return;
+	}
+	if (!__sm_small_is_better(__sm_small_maximum(map),
+	        __sm_small_bytes(map), __sm_small_chunk_bytes(map))) {
+		(void)__sm_promote(map);
+	}
+}
+
+/*
  * Emit the single contiguous run {0..run_len-1} of a small-mode map as
  * one descriptor-only RLE chunk (start 0), replacing the small body in
  * place within the existing capacity.  Returns true on success; false
@@ -5065,13 +5142,13 @@ __sm_promote_run_as_rle(sm_t *map, uint64_t run_len)
 	/* 8 (count) + 8 (start) + 8 (RLE descriptor). */
 	const size_t need = SM_SIZEOF_OVERHEAD + SM_SIZEOF_OVERHEAD +
 	    sizeof(__sm_bitvec_t);
-	const size_t capacity = SM_CHUNK_MAX_CAPACITY;
+	const size_t capacity = __sm_canon_rle_capacity((size_t)run_len);
 	__sm_chunk_t chunk;
 	if (need > __sm_cap(map)) {
 		return (false);
 	}
-	/* Capacity is the enclosing 2048-bit chunk window; run_len <=
-	 * SM_SMALL_MAX_BITS (1024) < SM_CHUNK_MAX_CAPACITY (2048). */
+	/* The capacity is the run rounded up to whole 2048-bit windows, as
+	 * every writer lays a run down. */
 	__sm_set_chunk_count(map, 1);
 	__sm_store_idx(&map->m_data[SM_SIZEOF_OVERHEAD], 0); /* start = 0 */
 	__sm_chunk_init(&chunk,
@@ -5135,10 +5212,13 @@ __sm_promote(sm_t *map)
 		}
 	}
 
-	/* Reset to an empty chunk-mode map and re-add every set bit.  Each
-	 * add stays within [0, SM_SMALL_MAX_BITS) == one chunk, so the peak
-	 * footprint is one chunk; if that exceeds capacity, add returns
-	 * ENOSPC and we restore the small header. */
+	/* Reset to an empty chunk-mode map and re-add every set bit in
+	 * ascending order.  The adds stay within [0, SM_SMALL_MAX_BITS), at
+	 * most two chunks, and the map only grows on the way, so the peak
+	 * footprint is the final one; if that exceeds capacity, an add
+	 * returns ENOSPC and we restore the small form.  A run from bit 0
+	 * that reaches past 64 bits turns into an RLE chunk as it is added,
+	 * the shape the ascending order of a member-by-member build gives. */
 	map->m_data_used = SM_SIZEOF_OVERHEAD;
 	__sm_set_chunk_count(map, 0);
 	for (pi = 0; pi < n; pi++) {
@@ -5162,6 +5242,48 @@ __sm_promote(sm_t *map)
 }
 
 /*
+ * Expand chunk `chunk` (starting at bit `start`, which lies below
+ * SM_SMALL_MAX_BITS) into `out`, the small form's words, ORing its
+ * members in.  Returns false when a member lies at or above
+ * SM_SMALL_MAX_BITS, which rules out the small form.
+ */
+static bool
+__sm_demote_chunk(const __sm_chunk_t *chunk, uint64_t start,
+    uint64_t out[SM_SMALL_MAX_WORDS])
+{
+	const size_t base = (size_t)(start / 64);
+	__sm_bitvec_t w32[SM_FLAGS_PER_INDEX];
+	int cap[SM_FLAGS_PER_INDEX];
+	size_t iw;
+	if (__sm_chunk_is_rle(chunk)) {
+		const uint64_t length = __sm_chunk_rle_get_length(chunk);
+		uint64_t bit;
+		if (length > (uint64_t)SM_SMALL_MAX_BITS - start) {
+			return (false);
+		}
+		for (bit = 0; bit + 64 <= length; bit += 64) {
+			out[base + (size_t)(bit / 64)] = ~(uint64_t)0;
+		}
+		if (bit < length) {
+			out[base + (size_t)(bit / 64)] |=
+			    ((uint64_t)1 << (length - bit)) - 1;
+		}
+		return (true);
+	}
+	__sm_expand_sparse_chunk(chunk, w32, cap);
+	for (iw = 0; iw < SM_FLAGS_PER_INDEX; iw++) {
+		if (!cap[iw] || w32[iw] == 0) {
+			continue;
+		}
+		if (base + iw >= SM_SMALL_MAX_WORDS) {
+			return (false);
+		}
+		out[base + iw] |= w32[iw];
+	}
+	return (true);
+}
+
+/*
  * If a chunk-mode map now holds only indices below SM_SMALL_MAX_BITS and
  * the small form would be no larger, convert it to small mode in place.
  * Always fits (small form is smaller than the chunk form it replaces).
@@ -5170,20 +5292,12 @@ __sm_promote(sm_t *map)
 static void
 __sm_try_demote(sm_t *map)
 {
+	uint64_t out[SM_SMALL_MAX_WORDS];
 	size_t count;
 	uint8_t *p;
-	__sm_idx_t start;
-	__sm_chunk_t chunk;
-	__sm_bitvec_t w32[SM_FLAGS_PER_INDEX];
-	int cap[SM_FLAGS_PER_INDEX];
-	size_t hi_word = 0;
-	bool any = false;
-	int iw;
-	uint64_t maxbit;
 	size_t nwords;
 	size_t small_bytes;
-	uint64_t out[SM_SMALL_MAX_WORDS];
-	size_t iw2;
+	size_t i;
 
 	if (map == NULL || __sm_is_small(map) || map->m_data == NULL) {
 		return;
@@ -5197,75 +5311,80 @@ __sm_try_demote(sm_t *map)
 		 * same as small with zero words). */
 		return;
 	}
-	if (count > 1) {
-		return; /* spans >1 chunk => max index >= 2048 > threshold */
-	}
-	/* Single chunk: it must start at 0 for the small form (from bit 0)
-	 * to represent it, and every index must be < SM_SMALL_MAX_BITS. */
-	p = __sm_get_chunk_data(map, 0);
-	start = __sm_load_idx((const uint8_t *)p);
-	if (start != 0) {
+	/* Every member must lie below SM_SMALL_MAX_BITS, which one or two
+	 * chunk windows cover. */
+	if (count > SM_SMALL_MAX_BITS / SM_CHUNK_MAX_CAPACITY) {
 		return;
 	}
-	__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
-	/* An RLE chunk cannot be word-expanded by __sm_expand_sparse_chunk;
-	 * decode it as the run {0..length-1} it encodes.  A demote target
-	 * only exists when the whole set is below the small cap, so an RLE
-	 * chunk here holds a run shorter than one chunk. */
-	if (__sm_chunk_is_rle(&chunk)) {
-		const size_t length = __sm_chunk_rle_get_length(&chunk);
-		size_t bit;
-		if (length == 0 || length > SM_SMALL_MAX_BITS) {
+	/* A second chunk starts at bit 2048 or later, so the small form then
+	 * needs at least 33 words, which is larger than most such maps. */
+	if (count > 1 && SM_SIZEOF_OVERHEAD + (SM_FLAGS_PER_INDEX + 1) *
+	        sizeof(uint64_t) > map->m_data_used) {
+		return;
+	}
+
+	/* Cheap refusals first, from the descriptors alone: a chunk that
+	 * starts at or past the cap, or a small form (header plus a word for
+	 * every slot up to the highest one holding data) larger than the
+	 * bytes in use.  ONES and MIXED are the flags with the high bit set,
+	 * so the highest data slot is the top set bit of desc & HI_BITS.
+	 * Only when the demote can happen are the chunks expanded. */
+	p = __sm_get_chunk_data(map, 0);
+	nwords = 0;
+	for (i = 0; i < count; i++) {
+		const uint64_t start = __sm_load_idx((const uint8_t *)p);
+		__sm_chunk_t chunk;
+		size_t top;
+		__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+		if (start >= SM_SMALL_MAX_BITS) {
 			return;
 		}
-		maxbit = (uint64_t)length - 1;
-		nwords = (size_t)(maxbit / 64) + 1;
-		small_bytes = SM_SIZEOF_OVERHEAD +
-		    nwords * sizeof(uint64_t);
-		if (small_bytes > map->m_data_used) {
-			return; /* chunk (RLE) form is smaller; keep it */
+		if (__sm_chunk_is_rle(&chunk)) {
+			const uint64_t len = __sm_chunk_rle_get_length(&chunk);
+			if (len == 0 || len > (uint64_t)SM_SMALL_MAX_BITS - start) {
+				return;
+			}
+			top = (size_t)((start + len - 1) / 64) + 1;
+		} else {
+			const __sm_bitvec_t hi = chunk.m_data[0] &
+			    SM_DESC_HI_BITS;
+			top = hi == 0 ? 0 : (size_t)(start / 64) +
+			    (size_t)(63 - SM_CLZ64(hi)) / 2 + 1;
 		}
-		memset(out, 0, sizeof(out));
-		for (bit = 0; bit < length; bit++) {
-			out[bit / 64] |= (uint64_t)1 << (bit % 64);
+		if (top > nwords) {
+			nwords = top;
 		}
-		__sm_small_set_header(map, nwords);
-		memcpy(__sm_small_words(map), out,
-		    nwords * sizeof(uint64_t));
-		map->m_data_used = small_bytes;
+		p += SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+	}
+	if (nwords > SM_SMALL_MAX_WORDS ||
+	    SM_SIZEOF_OVERHEAD + nwords * sizeof(uint64_t) > map->m_data_used) {
 		return;
 	}
-	__sm_expand_sparse_chunk(&chunk, w32, cap);
-	/* Highest set bit within the chunk. */
-	for (iw = 0; iw < (int)SM_FLAGS_PER_INDEX; iw++) {
-		if (cap[iw] && w32[iw] != 0) {
-			hi_word = (size_t)iw;
-			any = true;
+
+	/* Expand every chunk into the small form's words. */
+	memset(out, 0, sizeof(out));
+	p = __sm_get_chunk_data(map, 0);
+	for (i = 0; i < count; i++) {
+		__sm_chunk_t chunk;
+		__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+		if (!__sm_demote_chunk(&chunk, __sm_load_idx((const uint8_t *)p),
+		        out)) {
+			return;
 		}
+		p += SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
 	}
-	if (!any) {
-		/* Chunk with no set bits: collapse to empty chunk-mode. */
+	/* The descriptors bounded the words; the members fix the count. */
+	while (nwords > 0 && out[nwords - 1] == 0) {
+		nwords--;
+	}
+	if (nwords == 0) {
+		/* No set bits: collapse to empty chunk-mode. */
 		map->m_data_used = SM_SIZEOF_OVERHEAD;
 		__sm_set_chunk_count(map, 0);
 		return;
 	}
-	maxbit = (uint64_t)hi_word * 64 +
-	    (63 - (uint64_t)SM_CLZ64(w32[hi_word]));
-	if (maxbit >= SM_SMALL_MAX_BITS) {
-		return;
-	}
-	nwords = (size_t)(maxbit / 64) + 1;
-	small_bytes = SM_SIZEOF_OVERHEAD +
-	    nwords * sizeof(uint64_t);
-	if (small_bytes > map->m_data_used) {
-		return; /* chunk form is already smaller; keep it */
-	}
-	/* Build the small form from the expanded words.  small_bytes <=
-	 * m_data_used <= capacity, so it always fits. */
-	memset(out, 0, sizeof(out));
-	for (iw2 = 0; iw2 < nwords; iw2++) {
-		out[iw2] = w32[iw2];
-	}
+	/* small_bytes <= m_data_used <= capacity, so it always fits. */
+	small_bytes = SM_SIZEOF_OVERHEAD + nwords * sizeof(uint64_t);
 	__sm_small_set_header(map, nwords);
 	memcpy(__sm_small_words(map), out, nwords * sizeof(uint64_t));
 	map->m_data_used = small_bytes;
@@ -5318,6 +5437,79 @@ __sm_materialize(const sm_t *small)
 		}
 	}
 	return (m);
+}
+
+/* The word-wise operations __sm_small_setop applies. */
+enum {
+	SM_SMALL_OR,
+	SM_SMALL_AND,
+	SM_SMALL_ANDNOT,
+	SM_SMALL_XOR
+};
+
+/*
+ * A set operation on two small-set maps, done on their words.  The
+ * result is allocated at its exact size and ends in the form an add of
+ * its members would leave: small unless the chunk form is strictly
+ * smaller (see __sm_add_dispatch).  Returns NULL for an empty result
+ * (the sm_union family's convention) and on allocation failure, with
+ * errno ENOMEM in that case only.
+ */
+static sm_t *
+__sm_small_setop(const sm_t *a, const sm_t *b, int op)
+{
+	const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+	const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+	const size_t na = __sm_small_nwords(a);
+	const size_t nb = __sm_small_nwords(b);
+	const size_t n = na > nb ? na : nb;
+	uint64_t w[SM_SMALL_MAX_WORDS];
+	size_t len = 0;
+	size_t i;
+	sm_t *r;
+
+	/* Compute every word, then trim the trailing zero words. */
+	for (i = 0; i < n; i++) {
+		const __sm_bitvec_t x = i < na ? wa[i] : 0;
+		const __sm_bitvec_t y = i < nb ? wb[i] : 0;
+		switch (op) {
+		case SM_SMALL_OR:
+			w[i] = x | y;
+			break;
+		case SM_SMALL_AND:
+			w[i] = x & y;
+			break;
+		case SM_SMALL_ANDNOT:
+			w[i] = x & ~y;
+			break;
+		default:
+			w[i] = x ^ y;
+			break;
+		}
+		if (w[i] != 0) {
+			len = i + 1;
+		}
+	}
+	if (len == 0) {
+		return (NULL);
+	}
+
+	/* Lay the words down as a small body in an exact-size map. */
+	r = sm_create(SM_SIZEOF_OVERHEAD + len * sizeof(uint64_t));
+	if (r == NULL) {
+		errno = ENOMEM;
+		return (NULL);
+	}
+	__sm_small_set_header(r, len);
+	memcpy(__sm_small_words(r), w, len * sizeof(uint64_t));
+	r->m_data_used = SM_SIZEOF_OVERHEAD + len * sizeof(uint64_t);
+
+	/* A chunk form that is strictly smaller always fits in place. */
+	if (!__sm_small_is_better(__sm_small_maximum(r), __sm_small_bytes(r),
+	        __sm_small_chunk_bytes(r))) {
+		(void)__sm_promote(r);
+	}
+	return (r);
 }
 
 /*
@@ -5487,9 +5679,10 @@ __sm_map_unset(sm_t *map, uint64_t idx, const bool coalesce)
 	__sm_chunk_init(&chunk, NULL);
 	__sm_assert(sm_get_size(map) >= SM_SIZEOF_OVERHEAD);
 
-	/* Clearing a bit could require an additional vector, let's ensure we have that
-	 * space available in the buffer first, or ENOMEM now. */
-	SM_ENOUGH_SPACE(SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t));
+	/* No up-front space check: only the two paths that grow the stream
+	 * need room, and each checks for itself (a ONES word turning MIXED
+	 * below, and __sm_separate_rle_chunk).  Every other clear shrinks
+	 * the stream or leaves it alone, so it works in a full buffer. */
 
 	/* Determine if there is a chunk that could contain this index. */
 	offset = (size_t)__sm_get_chunk_offset(map, idx, NULL);
@@ -5677,21 +5870,24 @@ sm_remove(sm_t *map, const uint64_t idx)
 	__sm_card_invalidate(map);
 	if (__sm_is_small(map)) {
 		const size_t w = (size_t)(idx / 64);
-		if (w < __sm_small_nwords(map)) {
-			size_t n;
-			__sm_bitvec_unaligned_t *words;
-			__sm_small_words(map)[w] &=
-			    ~((uint64_t)1 << (idx % 64));
+		size_t n = __sm_small_nwords(map);
+		if (w < n) {
+			__sm_bitvec_unaligned_t *words = __sm_small_words(map);
+			words[w] &= ~((uint64_t)1 << (idx % 64));
 			/* Shrink the trailing all-zero words so the footprint
-			 * tracks the new maximum index. */
-			n = __sm_small_nwords(map);
-			words = __sm_small_words(map);
-			while (n > 0 && words[n - 1] == 0) {
-				n--;
+			 * tracks the new maximum index.  Only clearing the
+			 * last word can leave one. */
+			if (w + 1 == n && words[w] == 0) {
+				while (n > 0 && words[n - 1] == 0) {
+					n--;
+				}
+				__sm_small_set_header(map, n);
+				map->m_data_used = SM_SIZEOF_OVERHEAD +
+				    n * sizeof(uint64_t);
 			}
-			__sm_small_set_header(map, n);
-			map->m_data_used = SM_SIZEOF_OVERHEAD +
-			    n * sizeof(uint64_t);
+			/* An emptied word can make the chunk form the smaller
+			 * one (it stores the word as a flag). */
+			__sm_small_settle(map, w, false);
 		}
 		return (idx);
 	}
@@ -5800,11 +5996,9 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 	size_t capacity;
 	__sm_assert(sm_get_size(map) >= SM_SIZEOF_OVERHEAD);
 
-	/*
-	 * Setting a bit could require an additional vector, let's ensure we have that
-	 * space available in the buffer first, or ENOMEM now.
-	 */
-	SM_ENOUGH_SPACE(SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t));
+	/* No up-front space check: each path below that grows the stream
+	 * checks for the bytes it needs before it writes, so a set that
+	 * only rewrites a word or a descriptor works in a full buffer. */
 
 	/* Determine if there is a chunk that could contain this index. */
 	offset = (size_t)__sm_get_chunk_offset(map, idx, cur);
@@ -5829,10 +6023,10 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 		const uint8_t buf[SM_SIZEOF_OVERHEAD +
 		    (sizeof(__sm_bitvec_t) * 2)] = { 0 };
 		const __sm_bitvec_unaligned_t *v;
-		/* Capacity was established by the SM_ENOUGH_SPACE() above; a
-		 * failure here would mean that check and this size disagree,
-		 * so propagate ENOSPC rather than corrupt the buffer. */
-		if (SM_UNLIKELY(!__sm_append_data(map, &buf[0], sizeof(buf)))) {
+		/* An append, not an insert, so no SM_ENOUGH_SPACE slack:
+		 * __sm_append_data checks for exactly these bytes and fails
+		 * with ENOSPC, writing nothing, when they do not fit. */
+		if (!__sm_append_data(map, &buf[0], sizeof(buf))) {
 			return (SM_IDX_MAX);
 		}
 		p = __sm_get_chunk_data(map, 0);
@@ -5909,6 +6103,10 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 		 * inside, at, or past the run correctly.
 		 */
 		__sm_assert(__sm_chunk_is_rle(&chunk) == false);
+		/* Widening rewrites the descriptor in place, so make sure the
+		 * payload word the add below may need fits first: an ENOSPC
+		 * after the rewrite would leave the map changed. */
+		SM_ENOUGH_SPACE(sizeof(__sm_bitvec_t));
 		__sm_chunk_increase_capacity(&chunk, SM_CHUNK_MAX_CAPACITY);
 		capacity = __sm_chunk_get_capacity(&chunk);
 	}
@@ -6033,12 +6231,11 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 	}
 
 	ret_idx = __sparsemap_add(map, idx, p, offset, NULL);
-	if (ret_idx != idx) {
-		goto done;
-	}
 
 done:;
-	if (coalesce) {
+	/* A set that failed (ENOSPC) left the map as it was; merging its
+	 * chunks now would change the bytes behind a failure. */
+	if (coalesce && ret_idx != SM_IDX_MAX) {
 		__sm_coalesce_chunk(map, &chunk, offset, start, p, idx, true,
 		    left_hint);
 	}
@@ -6122,12 +6319,57 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		errno = EINVAL;
 		return (SM_IDX_MAX);
 	}
+	/* A bit already set in a small map changes nothing, not even the
+	 * cursor or the cached count. */
+	if (small && idx / 64 < (uint64_t)__sm_small_nwords(map) &&
+	    ((__sm_small_words(map)[(size_t)(idx / 64)] >> (idx % 64)) & 1u) !=
+	        0) {
+		return (idx);
+	}
 	__sm_card_invalidate(map);
 
 	if ((small || empty_chunk) && idx < SM_SMALL_MAX_BITS) {
 		const size_t used = map->m_data_used;
+		const size_t nw0 = small ? __sm_small_nwords(map) : 0;
+		const size_t w = (size_t)(idx / 64);
 		uint64_t rc;
-		uint64_t maxbit;
+		/* Adding past the last word writes every word up to idx's.
+		 * When that small form does not fit, the add still succeeds if
+		 * the map would then take its chunk form (when that form is
+		 * strictly smaller) and the chunk form fits: build it in
+		 * scratch and copy it in.  This is the form the add reaches
+		 * with room to spare. */
+		if (w >= nw0 && SM_SIZEOF_OVERHEAD + (w + 1) * sizeof(uint64_t) >
+		    __sm_cap(map)) {
+			const size_t small_bytes = SM_SIZEOF_OVERHEAD +
+			    (w + 1) * sizeof(uint64_t);
+			SM_ALIGNAS(__sm_bitvec_t) uint8_t buf[SM_PROMOTE_SCRATCH];
+			sm_t probe;
+			size_t chunk_bytes;
+			/* The new small form, laid down in scratch. */
+			probe.m_data = buf;
+			__sm_set_cap_kind(&probe, sizeof(buf), SM_WRAPPED);
+			memset(buf, 0, small_bytes);
+			if (small) {
+				memcpy(__sm_small_words(&probe),
+				    __sm_small_words(map), nw0 * sizeof(uint64_t));
+			}
+			__sm_small_set_header(&probe, w + 1);
+			__sm_small_words(&probe)[w] |= (uint64_t)1 << (idx % 64);
+			probe.m_data_used = small_bytes;
+			chunk_bytes = __sm_small_chunk_bytes(&probe);
+			if (chunk_bytes >= small_bytes ||
+			    chunk_bytes > __sm_cap(map) || !__sm_promote(&probe)) {
+				errno = ENOSPC;
+				return (SM_IDX_MAX);
+			}
+			memcpy(map->m_data, buf, probe.m_data_used);
+			map->m_data_used = probe.m_data_used;
+			if (cur != NULL) {
+				__sm_cursor_reset(cur);
+			}
+			return (idx);
+		}
 		if (empty_chunk) {
 			/* Turn the empty chunk-mode buffer into an empty
 			 * small-mode map (zero words). */
@@ -6151,18 +6393,13 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		if (cur != NULL) {
 			__sm_cursor_reset(cur);
 		}
-		/* Keep the smaller of the two forms.  Promote only when the
-		 * chunk form is strictly smaller (it then always fits). */
-		maxbit = __sm_small_maximum(map);
-		if (!__sm_small_is_better(maxbit, __sm_small_bytes(map),
-		        __sm_small_chunk_bytes(map))) {
-			(void)__sm_promote(map);
-		}
+		/* Keep the smaller of the two forms. */
+		__sm_small_settle(map, w, __sm_small_nwords(map) != nw0);
 		return (idx);
 	}
 
 	/* Chunk-mode path (promote first if the map is still small).  The
-	 * small body is at most 136 bytes; keep a copy so an
+	 * small body is at most 520 bytes; keep a copy so an
 	 * insert that does not fit after the promote can put it back. */
 	{
 		uint8_t saved[SM_SIZEOF_OVERHEAD +
@@ -6238,6 +6475,35 @@ __sm_add_c(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 	return (__sm_add_dispatch(map, idx, cur));
 }
 
+/*
+ * The capacity sm_add_grow() and sm_add_grow_cursor() grow `map` to
+ * after an add of `idx` failed with ENOSPC: half again, and at least 128
+ * bytes more.  128 covers the most a single add can ask for, an RLE chunk
+ * separated around the new bit (three chunk starts and six words, plus
+ * the 8 bytes of slack SM_ENOUGH_SPACE keeps), so one grow always lets
+ * the retry succeed.  Growing by a fraction of the size keeps a build
+ * of n members at O(n) amortized copies while a small map stays small:
+ * the old 4 KiB floor gave a three-member map a 4 KiB buffer.
+ */
+static size_t
+__sm_grow_cap(const sm_t *map, uint64_t idx)
+{
+	const size_t cap = __sm_cap(map);
+	const size_t step = cap / 2;
+	size_t want = cap + (step > 128 ? step : 128);
+	/* A small-mode add writes every word up to idx's at once, which can
+	 * be more than one step; make room for all of them. */
+	if (idx < SM_SMALL_MAX_BITS &&
+	    (__sm_is_small(map) || sm_is_empty(map))) {
+		const size_t need = SM_SIZEOF_OVERHEAD +
+		    ((size_t)(idx / 64) + 1) * sizeof(uint64_t);
+		if (want < need) {
+			want = need;
+		}
+	}
+	return (want);
+}
+
 uint64_t
 sm_add_grow(sm_t **mapp, uint64_t idx)
 {
@@ -6252,10 +6518,7 @@ sm_add_grow(sm_t **mapp, uint64_t idx)
 	if (rc != SM_IDX_MAX || errno != ENOSPC)
 		return (rc);
 
-	/* ENOSPC: grow geometrically with a 4 KiB floor. */
-	new_cap = sm_get_capacity(m) * 2;
-	if (new_cap < 4096)
-		new_cap = 4096;
+	new_cap = __sm_grow_cap(m, idx);
 	grown = sm_set_data_size(m, NULL, new_cap);
 	if (grown == NULL)
 		return (SM_IDX_MAX);
@@ -6277,10 +6540,7 @@ sm_add_grow_cursor(sm_t **mapp, uint64_t idx, sm_cursor_t *cur)
 	if (rc != SM_IDX_MAX || errno != ENOSPC)
 		return (rc);
 
-	/* ENOSPC: grow geometrically with a 4 KiB floor. */
-	new_cap = sm_get_capacity(m) * 2;
-	if (new_cap < 4096)
-		new_cap = 4096;
+	new_cap = __sm_grow_cap(m, idx);
 	grown = sm_set_data_size(m, NULL, new_cap);
 	if (grown == NULL)
 		return (SM_IDX_MAX);
@@ -6596,18 +6856,17 @@ sm_get_size(sm_t *map)
  * @param[in] map A pointer to the sm_t instance to be counted.
  * @return The total number of elements in the sparse map.
  */
+static uint64_t __sm_count_const(const sm_t *map);
+
 size_t
 sm_cardinality(sm_t *map)
 {
 	size_t count;
 	if (map == NULL)
-		return (sm_rank(map, 0, SM_IDX_MAX, true));
+		return (0);
 	if (__sm_card_is_valid(map))
 		return (__sm_card_get(map));
-	if (__sm_is_small(map))
-		count = (size_t)__sm_small_cardinality(map);
-	else
-		count = sm_rank(map, 0, SM_IDX_MAX, true);
+	count = (size_t)__sm_count_const(map);
 	__sm_card_store(map, count);
 	return (count);
 }
@@ -7702,7 +7961,7 @@ sm_offset(const sm_t *map, ssize_t offset)
 		sm_free(m);
 		if (r != NULL)
 			__sm_try_demote(r);
-		return (r);
+		return (__sm_fit(r));
 	}
 
 	/* offset == 0: just copy */
@@ -8123,7 +8382,7 @@ sm_offset(const sm_t *map, ssize_t offset)
 	/* Coalesce adjacent chunks where possible */
 	__sm_coalesce_map(result);
 
-	return (result);
+	return (__sm_fit(result));
 }
 
 /* -------------------------------------------------------------------
@@ -8603,6 +8862,11 @@ typedef struct {
 	 * one. */
 	uint64_t run_lo[SM_CHUNK_MAX_CAPACITY / 2 + 1];
 	uint64_t run_hi[SM_CHUNK_MAX_CAPACITY / 2 + 1];
+	/* Small-set maps: the words, decoded one 32-word window per step
+	 * (count is then the number of windows), so a window yields at most
+	 * as many runs as a chunk does. */
+	const __sm_bitvec_unaligned_t *small;
+	size_t nsmall;
 	size_t nruns;
 	size_t next_run;
 	/* One-run lookahead for seam-coalescing in __sm_run_next: the first
@@ -8663,34 +8927,28 @@ __sm_run_append_word(uint64_t *run_lo, uint64_t *run_hi, size_t *nruns,
 static void
 __sm_run_iter_init(__sm_run_iter_t *it, const sm_t *map)
 {
-	memset(it, 0, sizeof(*it));
+	/* Clear only the scalar state.  The run arrays are written before
+	 * they are read (nruns bounds every read), and zeroing their 16 KiB
+	 * cost more than the whole walk of a small map. */
+	it->idx = 0;
+	it->p = NULL;
+	it->nruns = 0;
+	it->next_run = 0;
+	it->have_peek = false;
+	it->peek_lo = 0;
+	it->peek_hi = 0;
 	it->map = map;
+	it->small = NULL;
+	it->nsmall = 0;
 	if (map == NULL || sm_is_empty(map)) {
 		it->count = 0;
 		return;
 	}
 	if (__sm_is_small(map)) {
-		/* Decode the whole small map into the run buffer up front and
-		 * leave count == 0 so __sm_run_next just drains it.  A small
-		 * map spans < SM_SMALL_MAX_BITS (<= 1024) bits, whose worst
-		 * case (alternating) is <= 512 runs -- well within the buffer.
-		 * run_hi is exclusive here, matching __sm_run_decode_chunk. */
-		const __sm_bitvec_unaligned_t *w = __sm_small_words(map);
-		const size_t n = __sm_small_nwords(map);
-		bool open = false;
-		uint64_t cur_lo = 0, cur_hi = 0;
-		size_t i;
-		it->count = 0;
-		it->nruns = 0;
-		it->next_run = 0;
-		for (i = 0; i < n; i++) {
-			__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns,
-			    &open, &cur_lo, &cur_hi, (uint64_t)i * 64, w[i]);
-		}
-		if (open) {
-			it->run_lo[it->nruns] = cur_lo;
-			it->run_hi[it->nruns++] = cur_hi;
-		}
+		it->small = __sm_small_words(map);
+		it->nsmall = __sm_small_nwords(map);
+		it->count = (it->nsmall + SM_FLAGS_PER_INDEX - 1) /
+		    SM_FLAGS_PER_INDEX;
 		return;
 	}
 	it->count = __sm_get_chunk_count(map);
@@ -8763,6 +9021,35 @@ __sm_run_decode_chunk(__sm_run_iter_t *it, __sm_idx_t start)
 }
 
 /*
+ * Decompose window `win` (words [32 win, 32 win + 32)) of a small-set
+ * map into its runs, like __sm_run_decode_chunk does for a chunk.  A run
+ * that crosses into the next window is cut at the window edge, and
+ * __sm_run_next joins the pieces again.
+ */
+static void
+__sm_run_decode_small(__sm_run_iter_t *it, size_t win)
+{
+	const size_t first = win * SM_FLAGS_PER_INDEX;
+	size_t last = first + SM_FLAGS_PER_INDEX;
+	bool open = false;
+	uint64_t cur_lo = 0, cur_hi = 0;
+	size_t i;
+	if (last > it->nsmall) {
+		last = it->nsmall;
+	}
+	it->nruns = 0;
+	it->next_run = 0;
+	for (i = first; i < last; i++) {
+		__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns, &open,
+		    &cur_lo, &cur_hi, (uint64_t)i * 64, it->small[i]);
+	}
+	if (open) {
+		it->run_lo[it->nruns] = cur_lo;
+		it->run_hi[it->nruns++] = cur_hi;
+	}
+}
+
+/*
  * Yield the next physically-present run, exactly as decoded (per-chunk,
  * NOT coalesced across seams).  Returns false when exhausted.  This is
  * the raw producer; __sm_run_next layers seam-coalescing on top.
@@ -8781,6 +9068,10 @@ __sm_run_next_raw(__sm_run_iter_t *it, uint64_t *lo, uint64_t *hi)
 		/* Current chunk exhausted; decode the next one. */
 		if (it->idx >= it->count) {
 			return (false);
+		}
+		if (it->small != NULL) {
+			__sm_run_decode_small(it, it->idx++);
+			continue;
 		}
 		{
 			const __sm_idx_t start =
@@ -8869,7 +9160,8 @@ typedef struct {
 	size_t nsmall;
 } __sm_wwalk_t;
 
-/* Load the chunk at w->p into w, or return false at the end. */
+/* Load the chunk at w->p into w, or return false at the end.  A small
+ * map steps one 32-word window at a time. */
 static bool
 __sm_wwalk_next(__sm_wwalk_t *w)
 {
@@ -8879,6 +9171,12 @@ __sm_wwalk_next(__sm_wwalk_t *w)
 		return (false);
 	}
 	w->left--;
+	if (w->small != NULL) {
+		w->small += SM_FLAGS_PER_INDEX;
+		w->nsmall -= SM_FLAGS_PER_INDEX;
+		w->lo += SM_CHUNK_MAX_CAPACITY;
+		return (true);
+	}
 	w->lo = __sm_load_idx(w->p);
 	__sm_chunk_init(&chunk, (uint8_t *)(uintptr_t)(w->p + SM_SIZEOF_OVERHEAD));
 	w->rle = __sm_chunk_is_rle(&chunk);
@@ -8901,9 +9199,11 @@ __sm_wwalk_init(__sm_wwalk_t *w, const sm_t *map)
 		return (false);
 	}
 	if (__sm_is_small(map)) {
+		/* Window 0 is current; `left` counts the windows after it. */
 		w->small = __sm_small_words(map);
 		w->nsmall = __sm_small_nwords(map);
 		w->lo = 0;
+		w->left = (w->nsmall - 1) / SM_FLAGS_PER_INDEX;
 		return (true);
 	}
 	w->left = __sm_get_chunk_count(map);
@@ -8965,20 +9265,36 @@ static void __sm_run_pair_counts(const sm_t *a, const sm_t *b, uint64_t *cnt_a,
 
 /*
  * The cardinality of a map that must not be written: the cached count
- * when it is valid, otherwise a count of the chunks (sm_cardinality()
- * would store the result into the cache through a const map).
+ * when it is valid, otherwise a popcount of a small map's words or of
+ * each chunk (sm_cardinality() stores the result; this cannot, through
+ * a const map).
  */
 static uint64_t
 __sm_count_const(const sm_t *map)
 {
+	size_t count;
+	uint8_t *p;
 	uint64_t n = 0;
-	if (map == NULL || sm_is_empty(map)) {
+	size_t i;
+	if (map == NULL || map->m_data_used < SM_SIZEOF_OVERHEAD) {
 		return (0);
 	}
 	if (__sm_card_is_valid(map)) {
 		return ((uint64_t)__sm_card_get(map));
 	}
-	__sm_run_pair_counts(map, NULL, &n, NULL, NULL, NULL);
+	if (__sm_is_small(map)) {
+		return (__sm_small_cardinality(map));
+	}
+	/* A popcount of each chunk: a sparse chunk's ONES flags and its
+	 * payload words, an RLE chunk's length. */
+	count = __sm_get_chunk_count(map);
+	p = __sm_get_chunk_data(map, 0);
+	for (i = 0; i < count; i++) {
+		__sm_chunk_t chunk;
+		__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+		n += (uint64_t)__sm_chunk_popcount(&chunk);
+		p += SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+	}
 	return (n);
 }
 
@@ -9039,10 +9355,10 @@ __sm_pair_inter_count(const sm_t *a, const sm_t *b)
 		}
 		/* Advance whichever chunk ends first (both when equal). */
 		if (aend <= bend) {
-			ha = wa.small == NULL && __sm_wwalk_next(&wa);
+			ha = __sm_wwalk_next(&wa);
 		}
 		if (bend <= aend) {
-			hb = wb.small == NULL && __sm_wwalk_next(&wb);
+			hb = __sm_wwalk_next(&wb);
 		}
 	}
 	return (inter);
@@ -9099,6 +9415,34 @@ __sm_run_pair_counts(const sm_t *a, const sm_t *b, uint64_t *cnt_a,
 }
 
 /*
+ * __sm_run_pair_any for two small-set maps: the same answer from a
+ * walk over their words.  A word past the end of either map is zero.
+ */
+static bool
+__sm_small_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
+{
+	const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+	const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+	const size_t na = __sm_small_nwords(a);
+	const size_t nb = __sm_small_nwords(b);
+	const size_t n = na < nb ? na : nb;
+	size_t i;
+	for (i = 0; i < n; i++) {
+		const __sm_bitvec_t x = wa[i];
+		const __sm_bitvec_t y = wb[i];
+		if ((want_shared ? (x & y) : (x & ~y)) != 0) {
+			return (true);
+		}
+	}
+	if (want_shared) {
+		return (false);
+	}
+	/* a's words past b's end are all members b lacks; the canonical
+	 * form ends on a nonzero word, so any such word holds one. */
+	return (na > nb);
+}
+
+/*
  * One early-exit lockstep pass over two maps' runs.  With want_shared
  * it reports whether a and b share a member; otherwise whether a holds
  * a member b lacks.  Either answer is found at the first run of a that
@@ -9112,6 +9456,9 @@ __sm_run_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
 	__sm_run_iter_t ia, ib;
 	uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
 	bool have_a, have_b;
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_pair_any(a, b, want_shared));
+	}
 	__sm_run_iter_init(&ia, a);
 	__sm_run_iter_init(&ib, b);
 	have_a = __sm_run_next(&ia, &alo, &ahi);
@@ -9803,6 +10150,8 @@ sm_xor(const sm_t *a, const sm_t *b)
 		return (sm_copy(b));
 	if (sm_is_empty(b))
 		return (sm_copy(a));
+	if (__sm_is_small(a) && __sm_is_small(b))
+		return (__sm_small_setop(a, b, SM_SMALL_XOR));
 
 	/* Allocate a result big enough for the union (upper bound). */
 	cap = sm_get_capacity(a) + sm_get_capacity(b);
@@ -9872,7 +10221,7 @@ sm_xor(const sm_t *a, const sm_t *b)
 		return (NULL);
 	}
 	__sm_try_demote(r);
-	return (r);
+	return (__sm_fit(r));
 }
 
 sm_t *
@@ -9946,7 +10295,7 @@ sm_extract_range(const sm_t *map, uint64_t lo, uint64_t hi)
 		return (NULL);
 	}
 	__sm_try_demote(r);
-	return (r);
+	return (__sm_fit(r));
 }
 
 size_t
@@ -9972,12 +10321,50 @@ sm_create_singleton(uint64_t idx)
 		errno = EINVAL;
 		return (NULL);
 	}
-	m = sm_create(1024);
-	if (m && sm_add(m, idx) == SM_IDX_MAX) {
-		sm_free(m);
-		return (NULL);
+	/* Lay the one member down directly, in the form sm_add picks: the
+	 * small body (header and every word up to idx's) when it is no
+	 * larger than one sparse chunk (count, start, descriptor and one
+	 * payload word, 32 bytes), else that chunk. */
+	{
+		const size_t chunk = SM_SIZEOF_OVERHEAD * 2 +
+		    2 * sizeof(__sm_bitvec_t);
+		const size_t nw = (size_t)(idx / 64) + 1;
+		const size_t small = idx < SM_SMALL_MAX_BITS
+		    ? SM_SIZEOF_OVERHEAD + nw * sizeof(uint64_t)
+		    : SIZE_MAX;
+		const uint64_t bit = (uint64_t)1 << (idx % 64);
+		if (small <= chunk) {
+			m = sm_create(small);
+			if (m != NULL) {
+				__sm_small_set_header(m, nw);
+				__sm_small_words(m)[nw - 1] = bit;
+				m->m_data_used = small;
+			}
+			return (m);
+		}
+		m = sm_create(chunk);
+		if (m != NULL) {
+			const uint64_t start = idx - idx % SM_CHUNK_MAX_CAPACITY;
+			const size_t slot = (size_t)(idx - start) / 64;
+			uint8_t *p = __sm_get_chunk_data(m, 0);
+			__sm_bitvec_t desc = 0;
+			size_t s;
+			/* Every slot ZEROS (a full window, as the writers lay a
+			 * new chunk down), the member's slot MIXED. */
+			for (s = 0; s < SM_FLAGS_PER_INDEX; s++) {
+				SM_CHUNK_SET_FLAGS(desc, s, s == slot
+				        ? SM_PAYLOAD_MIXED
+				        : SM_PAYLOAD_ZEROS);
+			}
+			__sm_set_chunk_count(m, 1);
+			__sm_store_idx(p, start);
+			__sm_store_u64(p + SM_SIZEOF_OVERHEAD, desc);
+			__sm_store_u64(p + SM_SIZEOF_OVERHEAD +
+			        sizeof(__sm_bitvec_t), bit);
+			m->m_data_used = chunk;
+		}
+		return (m);
 	}
-	return (m);
 }
 
 sm_t *
@@ -10002,9 +10389,9 @@ sm_create_from_range(uint64_t lo, uint64_t hi)
 			sm_free(grown);
 			return (NULL);
 		}
-		return (grown);
+		return (__sm_fit(grown));
 	}
-	return (m);
+	return (__sm_fit(m));
 }
 
 sm_t *
@@ -10013,14 +10400,14 @@ sm_create_from_array(const uint64_t *arr, size_t n)
 	sm_t *m;
 	if ((arr == NULL && n > 0) || __sm_holds_idx_max(arr, n))
 		return (NULL);
-	m = sm_create(1024);
+	m = sm_create(0);
 	if (m == NULL)
 		return (NULL);
 	if (!sm_add_many_grow(&m, arr, n)) {
 		sm_free(m);
 		return (NULL);
 	}
-	return (m);
+	return (__sm_fit(m));
 }
 
 uint64_t
@@ -10065,6 +10452,21 @@ sm_equals(const sm_t *a, const sm_t *b)
 		return (true);
 	if (a_empty != b_empty)
 		return (false);
+	/* Two small maps are canonical (no trailing zero word), so equal
+	 * sets have equal words. */
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		const size_t n = __sm_small_nwords(a);
+		const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+		const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+		size_t i;
+		if (n != __sm_small_nwords(b))
+			return (false);
+		for (i = 0; i < n; i++) {
+			if (wa[i] != wb[i])
+				return (false);
+		}
+		return (true);
+	}
 
 	/* Two sets are equal iff their maximal-run decompositions are the
 	 * identical interval sequence.  Walk both run streams in lockstep
@@ -10256,7 +10658,7 @@ __sm_replace_buffer(sm_t *dst, sm_t *result)
 	}
 	result_size = result->m_data_used;
 	if (__sm_cap(dst) < result_size) {
-		sm_t *grown = sm_set_data_size(dst, NULL, result_size + 64);
+		sm_t *grown = sm_set_data_size(dst, NULL, result_size);
 		if (grown == NULL) {
 			sm_free(result);
 			return (NULL);
@@ -10873,6 +11275,9 @@ sm_intersection(const sm_t *a, const sm_t *b)
 	if (a == NULL || b == NULL) {
 		return (NULL);
 	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_AND));
+	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
 		const sm_t *va = __sm_chunk_view(a, &oa);
@@ -11077,7 +11482,7 @@ sm_intersection(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 }
 
 /**
@@ -11209,6 +11614,9 @@ sm_difference(const sm_t *a, const sm_t *b)
 	__sm_check_invariants(b);
 	if (a == NULL) {
 		return (NULL);
+	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_ANDNOT));
 	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
@@ -11524,7 +11932,7 @@ sm_difference(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 }
 
 /**
@@ -11564,6 +11972,9 @@ sm_union(const sm_t *a, const sm_t *b)
 	__sm_check_invariants(b);
 	if (a == NULL && b == NULL) {
 		return (NULL);
+	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_OR));
 	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
@@ -11968,7 +12379,7 @@ sm_union(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 
 fail:
 	sm_free(result);

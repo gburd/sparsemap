@@ -630,7 +630,9 @@ typedef struct sm_locator {
  * compatibility, which is equivalent for this lineage).  The buffer can
  * later be grown via sm_set_data_size(map, NULL, new_size).
  *
- * @param[in] size  Buffer size in bytes (0 selects a 1024-byte default).
+ * @param[in] size  Buffer size in bytes.  0 (or any size below 8) makes
+ *                  the 8-byte empty map; grow it with sm_add_grow() or
+ *                  sm_set_data_size().
  * @returns A new sparsemap, or NULL on allocation failure.
  *
  * Example:
@@ -986,7 +988,7 @@ uint64_t sm_add(sm_t *map, uint64_t idx);
  *         rc = sm_add(m, idx);
  *     }
  *
- * On ENOSPC, doubles the buffer (with a 4 KiB floor) and retries.
+ * On ENOSPC, grows the buffer by half (at least 128 bytes) and retries.
  * If the grow succeeds but the retry still ENOSPCs, returns
  * SM_IDX_MAX and leaves *map valid (and possibly grown).  Any other
  * failure is returned without growing: \a idx == SM_IDX_MAX gives
@@ -1047,7 +1049,9 @@ uint64_t sm_remove(sm_t *map, uint64_t idx);
 
 /** @brief Count the total number of set bits (cardinality).
  *
- * Equivalent to `sm_rank(map, 0, SM_IDX_MAX, true)`.
+ * Equivalent to `sm_rank(map, 0, SM_IDX_MAX, true)`.  The count is
+ * cached in the map (see m_card_plus1), so a repeat call on an unchanged
+ * map is O(1); the first call after a change counts each chunk.
  *
  * @param[in] map  The sparsemap to query.
  * @returns Number of bits that are set to 1.
@@ -1115,7 +1119,7 @@ size_t sm_rank(sm_t *map, uint64_t x, uint64_t y, bool value);
  *
  * O(chunks): whole chunks are skipped by their population count; only
  * the chunk holding the answer is scanned, one 64-bit word at a time.
- * A small-set map (every member below 1024) is answered from its words.
+ * A small-set map (every member below 4096) is answered from its words.
  *
  * @param[in] map    The sparsemap to query (NULL is the empty map).
  * @param[in] n      Number of matching bits to skip (0 = first match).

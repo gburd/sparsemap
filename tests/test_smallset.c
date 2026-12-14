@@ -265,7 +265,7 @@ test_small_vs_chunk(void)
 	sm_free(chunk);
 }
 
-#define U 1100u
+#define U 4200u
 
 static void
 oracle_check(const char *name, const uint64_t *idx, size_t n)
@@ -451,6 +451,37 @@ test_rle_promote_marker(void)
 	sm_free(m);
 }
 
+/* A small map spans two chunk windows: every 37th bit below 4096 is a
+ * 64-word small body (520 bytes) that round-trips through the wire and
+ * answers like the chunk form would. */
+static void
+test_two_windows(void)
+{
+	uint64_t s[111];
+	uint8_t buf[600];
+	size_t n = 0, len;
+	sm_t *m, *r;
+	for (uint64_t x = 0; x < 4096; x += 37)
+		s[n++] = x;
+	oracle_check("every 37th below 4096", s, n);
+	m = build(s, n);
+	CHECK(is_small(m));
+	CHECK(sm_get_size(m) == 8 + 64 * 8);
+	CHECK(sm_get_size(m) == bitmapset_bytes(s[n - 1]));
+	len = sm_serialize(m, buf, sizeof(buf));
+	CHECK(len == 16 + 8 + 64 * 8);
+	r = sm_deserialize(buf, len);
+	CHECK(r != NULL && sm_equals(r, m) && is_small(r));
+	sm_free(r);
+	/* One bit past the cap leaves small mode, removing it comes back. */
+	CHECK(sm_add_grow(&m, 4096) == 4096);
+	CHECK(!is_small(m));
+	CHECK(sm_remove(m, 4096) == 4096);
+	CHECK(is_small(m));
+	CHECK(sm_validate(m));
+	sm_free(m);
+}
+
 int
 main(void)
 {
@@ -484,6 +515,7 @@ main(void)
 	  oracle_check("straddle-threshold", s, 5); }
 	{ uint64_t s[] = { 0, 137, 400, 699 }; oracle_check("sparse-spread", s, 4); }
 	{ uint64_t s[] = { 3, 40, 500, 500 }; oracle_check("dup-low", s, 4); }
+	test_two_windows();
 
 	if (failures) {
 		fprintf(stderr, "test_smallset: %d failure(s)\n", failures);
