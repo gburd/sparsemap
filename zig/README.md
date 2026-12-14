@@ -25,7 +25,7 @@ repository at a release tag (the Zig port is versioned with the C
 library, so the tag is the C release tag):
 
 ```sh
-zig fetch --save=sparsemap git+https://codeberg.org/gregburd/sparsemap#v5.10.0
+zig fetch --save=sparsemap git+https://codeberg.org/gregburd/sparsemap#v5.11.0
 ```
 
 Because the fetched tree is the whole repository, point a module at the

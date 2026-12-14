@@ -3,6 +3,14 @@
 Changes to the Zig port in `zig/`.  The port is versioned in lockstep
 with the C library (see the repository's CHANGELOG.md for the C side).
 
+## 5.11.0 (2026-12-14)
+
+- `deserialize` reads a small-set body of up to 64 words (4096 bits),
+  which the C library writes from 5.11.0 on; 5.10.0 refused more than
+  16.
+- Requires Zig 0.17 (`minimum_zig_version` 0.17.0): the build scripts
+  and the interop harness are ported; the library source is unchanged.
+
 ## 5.10.0 (2026-12-07)
 
 First release of the native Zig port.

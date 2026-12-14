@@ -1,6 +1,6 @@
 .{
     .name = .sparsemap,
-    .version = "5.10.0",
+    .version = "5.11.0",
     .fingerprint = 0x363a7f328d1398bf,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

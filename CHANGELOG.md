@@ -5,7 +5,18 @@ Notable changes per release.  The Rust port keeps its own log in
 across the C library, the Rust crate and the Python binding, so a
 release exists even where one of them is functionally unchanged.
 
-## Unreleased
+## 5.11.0
+
+Small maps up to 4096 bits are stored as PostgreSQL's `Bitmapset` stores
+them, and the library's own results take the memory they need instead
+of a 1 KiB floor.  Two small maps are compared and combined word by
+word.
+
+**A wire-compatibility note:** 5.11.0 writes a small-set body of up to
+64 words, which readers through 5.10.0 (C, Rust and Zig) refuse; every
+file 5.10.0 and earlier wrote still loads.  The wire-format version
+stays 2.  `sizeof(struct sparsemap)` and every function signature are
+unchanged.
 
 ### Changed
 
@@ -39,12 +50,28 @@ three-member set in one word (callgrind):
 |---|---|---|---|
 | `sm_equals` | 22 | 34,309 | 125 |
 | `sm_is_subset` | 23 | 34,154 | 81 |
-| `sm_union` + free | 188 | 9,043 | 424 |
-| `sm_add` of a member | 28 | 148 | 73 |
+| `sm_union` + free | 188 | 9,043 | 407 |
+| `sm_add` of a member | 28 | 148 | 70 |
+| `sm_cardinality` after an add | 75 | 205 | 82 |
 | `sm_create_singleton` + free | 273 | 758 | 223 |
 
 `sm_contains` and iteration are unchanged (34 and 238 instructions
-against 19 and 104).
+against 19 and 104).  A union, intersection or copy of a three-member
+map takes 64 heap bytes (5.10.0: 1072).
+
+### Fixed
+
+- **A remove left a small map in the larger form.**  Emptying an
+  interior word can make the chunk form smaller; `sm_remove` now takes
+  it ({16, 131, 320} is 48 bytes, not 56).
+
+### Toolchain
+
+The dev shell is on nixos-26.11 (gcc 16, clang 21, meson 1.12), the
+property tests on libhegel-v0.47.1, the Zig port on Zig 0.17, and CI on
+current pinned actions.  gcc 16 found an out-of-bounds read warning in
+`__sm_promote` in diagnostic builds (5.10.0 has it too); the copy is
+now clamped.
 
 ## 5.10.0
 
