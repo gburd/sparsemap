@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(set, "dense64")) { for (uint64_t i=0;i<64;i++) put(&m,i,ref); }
     else if (!strcmp(set, "run1000")) { for (uint64_t i=0;i<=1000;i++) put(&m,i,ref); }
     else if (!strcmp(set, "run1023")) { for (uint64_t i=0;i<1024;i++) put(&m,i,ref); }
+    else if (!strcmp(set, "twowin")) { for (uint64_t i=0;i<4096;i+=37) put(&m,i,ref); }
     else if (!strcmp(set, "empty")) { /* nothing */ }
     else if (!strcmp(set, "nearmax")) {
         /* The top of the universe; 2^64 - 1 is never a member. */

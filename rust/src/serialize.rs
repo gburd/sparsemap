@@ -68,8 +68,8 @@ const RLE_MAX_SPAN: u64 = 0x7FFF_FFFF; // 31-bit cap/len fields
 /// does emit it for near-zero sets.
 const SMALL_FLAG: u64 = 1 << 63;
 const SMALL_WMASK: u64 = (1 << 32) - 1;
-/// Hard cap on the word count, mirroring C's `SM_SMALL_MAX_WORDS` (16).
-const SMALL_MAX_WORDS: u64 = 16;
+/// Hard cap on the word count, mirroring C's `SM_SMALL_MAX_WORDS` (64).
+const SMALL_MAX_WORDS: u64 = 64;
 
 /// Error returned by [`SparseMap::from_bytes`] for malformed input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -762,9 +762,21 @@ mod hostile {
     }
 
     #[test]
+    fn small_decodes_two_windows() {
+        let mut b = small_header(64);
+        for _ in 0..64 {
+            b.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let m = SparseMap::from_bytes(&b).expect("valid 64-word small body");
+        assert_eq!(m.len(), 64);
+        assert!(m.contains(63 * 64));
+        assert!(!m.contains(32 * 64 + 1));
+    }
+
+    #[test]
     fn small_rejects_nwords_over_cap() {
-        let mut b = small_header(17);
-        for _ in 0..17 {
+        let mut b = small_header(65);
+        for _ in 0..65 {
             b.extend_from_slice(&1u64.to_le_bytes());
         }
         assert_eq!(SparseMap::from_bytes(&b), Err(DecodeError::Corrupt));

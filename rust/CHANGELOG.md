@@ -4,6 +4,15 @@ All notable changes to the Rust `sparsemap` crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com), and
 the crate follows [SemVer](https://semver.org).
 
+## [Unreleased]
+
+### Changed
+
+- `from_bytes` reads a C small-set body of up to 64 words (4096 bits),
+  up from 16.  The C library writes them for sets below 4096 from the
+  next release on.  The encoder is unchanged: `to_bytes` still writes
+  chunk mode only.
+
 ## [5.10.0] - 2026-12-07
 
 Matches the C library at 5.10.0.  Wire format unchanged (version 2);
