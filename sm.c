@@ -5176,14 +5176,18 @@ __sm_promote_run_as_rle(sm_t *map, uint64_t run_len)
 static bool
 __sm_promote(sm_t *map)
 {
-	/* Snapshot the bits; the buffer is reused for the chunk form. */
-	const size_t n = __sm_small_nwords(map);
+	/* Snapshot the bits; the buffer is reused for the chunk form.  A
+	 * valid small map has at most SM_SMALL_MAX_WORDS words; the clamp
+	 * holds the copy inside `words` even for one that is not. */
+	const size_t n = __sm_small_nwords(map) < SM_SMALL_MAX_WORDS
+	    ? __sm_small_nwords(map)
+	    : SM_SMALL_MAX_WORDS;
 	uint64_t words[SM_SMALL_MAX_WORDS];
 	uint64_t run_len = 0;
 	size_t pi;
 
 	__sm_assert(__sm_is_small(map));
-	__sm_assert(n <= SM_SMALL_MAX_WORDS);
+	__sm_assert(__sm_small_nwords(map) <= SM_SMALL_MAX_WORDS);
 	memcpy(words, __sm_small_words(map), n * sizeof(uint64_t));
 
 	/* RLE-cheapest single run from bit 0: emit one RLE chunk directly,
