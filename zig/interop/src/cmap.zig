@@ -22,9 +22,9 @@ pub const Error = error{ OutOfMemory, OutOfRange };
 /// The set operations the C library offers in place and allocating.
 pub const SetOp = enum { @"union", intersection, difference, xor };
 
-const enospc: c_int = @intFromEnum(std.posix.E.NOSPC);
-const einval: c_int = @intFromEnum(std.posix.E.INVAL);
-const erange: c_int = @intFromEnum(std.posix.E.RANGE);
+const enospc: c_int = @backingInt(std.posix.E.NOSPC);
+const einval: c_int = @backingInt(std.posix.E.INVAL);
+const erange: c_int = @backingInt(std.posix.E.RANGE);
 
 // The bool-taking sm.h calls go through src/shim.c, which takes an int:
 // see the comment there for the Zig 0.16.0 extern-bool problem.
@@ -252,7 +252,7 @@ pub const CMap = struct {
             .xor => c.sm_xor(self.p, other.p),
         };
         if (r) |p| return .{ .p = p };
-        if (errno() == @intFromEnum(std.posix.E.NOMEM)) return error.OutOfMemory;
+        if (errno() == @backingInt(std.posix.E.NOMEM)) return error.OutOfMemory;
         return init();
     }
 
@@ -262,7 +262,7 @@ pub const CMap = struct {
         clearErrno();
         if (c.sm_offset(self.p, @intCast(offset))) |p| return .{ .p = p };
         if (errno() == erange) return error.OutOfRange;
-        if (errno() == @intFromEnum(std.posix.E.NOMEM)) return error.OutOfMemory;
+        if (errno() == @backingInt(std.posix.E.NOMEM)) return error.OutOfMemory;
         return init();
     }
 

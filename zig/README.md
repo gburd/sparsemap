@@ -19,7 +19,7 @@ invariants, the algorithms and the porting decisions.
 
 ## Install
 
-Requires Zig 0.16.0.  The package lives in the `zig/` directory of the
+Requires Zig 0.17.  The package lives in the `zig/` directory of the
 sparsemap repository, whose top level is the C library.  Fetch the
 repository at a release tag (the Zig port is versioned with the C
 library, so the tag is the C release tag):

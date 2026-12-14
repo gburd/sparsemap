@@ -175,7 +175,7 @@ const Soak = struct {
     round: u64 = 0,
     step: u64 = 0,
     scratch: h.Scratch = .{},
-    counts: [std.meta.fields(Op).len]u64 = @splat(0),
+    counts: [std.enums.values(Op).len]u64 = @splat(0),
     checks: u64 = 0,
     /// Description of the operation in progress, for the failure report.
     what: [256]u8 = undefined,
@@ -291,7 +291,7 @@ fn manyWindows(s: *Soak, z: *SparseMap, cm: *CMap) !void {
 /// One random operation on the pair.
 fn stepOnce(s: *Soak, p: *Pair) !void {
     const op = pickOp(s);
-    s.counts[@intFromEnum(op)] += 1;
+    s.counts[@backingInt(op)] += 1;
     switch (op) {
         inline else => |o| {
             if (comptime !o.enabled()) unreachable; // pickOp only returns enabled ops
@@ -303,8 +303,7 @@ fn stepOnce(s: *Soak, p: *Pair) !void {
 /// Total weight of the enabled operations.
 const total_weight: u32 = blk: {
     var t: u32 = 0;
-    for (std.meta.fields(Op)) |f| {
-        const op: Op = @enumFromInt(f.value);
+    for (std.enums.values(Op)) |op| {
         if (op.enabled()) t += op.weight();
     }
     break :blk t;
@@ -312,8 +311,7 @@ const total_weight: u32 = blk: {
 
 fn pickOp(s: *Soak) Op {
     var x = s.r.uintLessThan(u32, total_weight);
-    inline for (std.meta.fields(Op)) |f| {
-        const op: Op = @enumFromInt(f.value);
+    inline for (comptime std.enums.values(Op)) |op| {
         if (comptime op.enabled()) {
             if (x < op.weight()) return op;
             x -= op.weight();
@@ -824,8 +822,8 @@ pub fn main(init: std.process.Init) !u8 {
         if (mismatch) "FAIL" else "ok", opts.seed, s.round, s.step, s.checks, secs,
     });
     try out.writeAll("operations exercised:");
-    inline for (std.meta.fields(Op), 0..) |f, i| {
-        if (comptime @as(Op, @enumFromInt(f.value)).enabled()) try out.print(" {s}={d}", .{ f.name, s.counts[i] });
+    inline for (comptime std.enums.values(Op), 0..) |op, i| {
+        if (comptime op.enabled()) try out.print(" {s}={d}", .{ @tagName(op), s.counts[i] });
     }
     try out.writeAll("\n");
     try out.flush();

@@ -29,7 +29,7 @@ const examples: []const []const u8 = &.{ "quickstart", "posting_list" };
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // The soak defaults to ReleaseSafe: fast, with every safety check on.
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimize mode of the soak (default ReleaseSafe)") orelse .ReleaseSafe;
+    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimize mode of the soak (default ReleaseSafe)") orelse .safe;
 
     const test_step = b.step("test", "Wire tests, examples and a short soak");
     const wire_step = b.step("wire", "C<->Zig wire compatibility tests (Debug and ReleaseSafe)");
@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(wire_step);
     test_step.dependOn(examples_step);
 
-    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe }) |mode| {
+    for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
         const wire = b.addTest(.{
             .name = b.fmt("wire-{s}", .{@tagName(mode)}),
             .root_module = harnessModule(b, target, mode, "src/wire_test.zig"),
@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
     // of `test`.
     const c_bugs = b.addTest(.{
         .name = "c-bugs",
-        .root_module = harnessModule(b, target, .Debug, "src/c_bugs_test.zig"),
+        .root_module = harnessModule(b, target, .debug, "src/c_bugs_test.zig"),
     });
     b.step("c-bugs", "Tests that pin known C library bugs (fail until C is fixed)")
         .dependOn(&b.addRunArtifact(c_bugs).step);
@@ -60,8 +60,8 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path(b.fmt("../examples/{s}.zig", .{name})),
                 .target = target,
-                .optimize = .Debug,
-                .imports = &.{.{ .name = "sparsemap", .module = libModule(b, target, .Debug) }},
+                .optimize = .debug,
+                .imports = &.{.{ .name = "sparsemap", .module = libModule(b, target, .debug) }},
             }),
         });
         const run = b.addRunArtifact(exe);
@@ -81,7 +81,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&smoke.step);
 
     const diff = b.addRunArtifact(diff_exe);
-    if (b.args) |args| diff.addArgs(args);
+    diff.addPassthruArgs();
     diff.has_side_effects = true;
     const diff_step = b.step("diff", "Differential soak: zig build diff -- --seed N --seconds S");
     diff_step.dependOn(&diff.step);
@@ -100,7 +100,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The sparsemap module from the library package, built for `mode`.
-fn libModule(b: *std.Build, target: std.Build.ResolvedTarget, mode: std.builtin.OptimizeMode) *std.Build.Module {
+fn libModule(b: *std.Build, target: std.Build.ResolvedTarget, mode: std.builtin.Optimize) *std.Build.Module {
     const dep = b.dependency("sparsemap", .{ .target = target, .optimize = mode });
     return dep.module("sparsemap");
 }
@@ -112,7 +112,7 @@ fn libModule(b: *std.Build, target: std.Build.ResolvedTarget, mode: std.builtin.
 fn harnessModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    mode: std.builtin.OptimizeMode,
+    mode: std.builtin.Optimize,
     root: []const u8,
 ) *std.Build.Module {
     const sm_h = b.addTranslateC(.{

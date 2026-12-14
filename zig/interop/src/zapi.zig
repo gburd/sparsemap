@@ -18,7 +18,7 @@ pub fn hasFn(comptime name: []const u8, comptime params: usize) bool {
     const T = @TypeOf(@field(SparseMap, name));
     const info = @typeInfo(T);
     if (info != .@"fn") return false;
-    return info.@"fn".params.len == params;
+    return info.@"fn".param_types.len == params;
 }
 
 /// The operations the harness knows how to drive, with the declaration
@@ -133,13 +133,11 @@ pub const Feature = enum {
 /// Write one line per feature (enabled or not) to `w`.
 pub fn report(w: *std.Io.Writer) std.Io.Writer.Error!void {
     var on: usize = 0;
-    inline for (std.meta.fields(Feature)) |fld| {
-        const f: Feature = @enumFromInt(fld.value);
+    inline for (comptime std.enums.values(Feature)) |f| {
         if (comptime f.enabled()) on += 1;
     }
-    try w.print("zig API: {d} of {d} harness features present\n", .{ on, std.meta.fields(Feature).len });
-    inline for (std.meta.fields(Feature)) |fld| {
-        const f: Feature = @enumFromInt(fld.value);
+    try w.print("zig API: {d} of {d} harness features present\n", .{ on, std.enums.values(Feature).len });
+    inline for (comptime std.enums.values(Feature)) |f| {
         const d = comptime f.decl();
         if (comptime !f.enabled()) try w.print("  missing: {s}\n", .{d[0]});
     }

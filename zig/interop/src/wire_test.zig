@@ -227,7 +227,8 @@ const top_base: u64 = h.max_u64 - 2047;
 /// header) and body words.
 fn stream(buf: *std.ArrayList(u8), head: u64, body: []const u64) !void {
     buf.clearRetainingCapacity();
-    var hdr: [16]u8 = .{ 0x73, 0x6d, 0x31, 0x30, 2, 1, 0, 0 } ++ .{0} ** 8;
+    const zeros: [8]u8 = @splat(0);
+    var hdr: [16]u8 = .{ 0x73, 0x6d, 0x31, 0x30, 2, 1, 0, 0 } ++ zeros;
     try buf.appendSlice(gpa, &hdr);
     var word: [8]u8 = undefined;
     std.mem.writeInt(u64, &word, head, .little);
@@ -239,6 +240,17 @@ fn stream(buf: *std.ArrayList(u8), head: u64, body: []const u64) !void {
 }
 
 const Hostile = struct { name: []const u8, head: u64, body: []const u64 };
+
+// Fixed bodies built with @splat (the ** repeat operator is gone in 0.17).
+const ones65: [65]u64 = @splat(1);
+const two_windows: [64]u64 = blk: {
+    var b: [64]u64 = @splat(0);
+    b[31] = 1 << 9;
+    b[32] = h.max_u64;
+    b[63] = 1 << 63;
+    break :blk b;
+};
+const zero16: [16]u8 = @splat(0);
 
 const hostile = [_]Hostile{
     .{ .name = "rle length > capacity", .head = 1, .body = &.{ 0, rleDesc(w, 2 * w) } },
@@ -255,7 +267,7 @@ const hostile = [_]Hostile{
     .{ .name = "chunk count short", .head = 1, .body = &.{ 0, all_ones, w, all_ones } },
     .{ .name = "missing payload word", .head = 1, .body = &.{ 0, 0b10 } },
     .{ .name = "huge chunk count", .head = 1 << 57, .body = &.{ 0, all_ones } },
-    .{ .name = "small set: 65 words", .head = (1 << 63) | 65, .body = &(.{1} ** 65) },
+    .{ .name = "small set: 65 words", .head = (1 << 63) | 65, .body = &ones65 },
     .{ .name = "small set: count past the end", .head = (1 << 63) | 3, .body = &.{ 1, 2 } },
     .{ .name = "small set: trailing bytes", .head = (1 << 63) | 1, .body = &.{ 1, 2 } },
 };
@@ -339,7 +351,7 @@ test "valid hand-built streams near the top decode identically" {
         .{ .name = "top single bit", .head = 1, .body = &.{ top_base, 0b10, 1 } },
         .{ .name = "rle capacity > length", .head = 1, .body = &.{ 0, rleDesc(3 * w, 5000) } },
         .{ .name = "small set from bit 0", .head = (1 << 63) | 2, .body = &.{ 1 | (1 << 63), 1 << 6 } },
-        .{ .name = "small set across two windows", .head = (1 << 63) | 64, .body = &(.{0} ** 31 ++ .{ 1 << 9, h.max_u64 } ++ .{0} ** 30 ++ .{1 << 63}) },
+        .{ .name = "small set across two windows", .head = (1 << 63) | 64, .body = &two_windows },
         // C 5.9 drops empty chunks before it validates, so these decode
         // to the empty map on both sides (the Rust port rejects the
         // zero-capacity one; C is the reference).
@@ -399,8 +411,8 @@ test "every Zig error is a precise DecodeError" {
     const cases = [_]struct { bytes: []const u8, want: []const u8 }{
         .{ .bytes = "", .want = "TooShort" },
         .{ .bytes = "sm1", .want = "TooShort" },
-        .{ .bytes = "xxxx\x02\x01\x00\x00" ++ "\x00" ** 16, .want = "BadMagic" },
-        .{ .bytes = "sm10\x03\x01\x00\x00" ++ "\x00" ** 16, .want = "UnsupportedVersion" },
+        .{ .bytes = "xxxx\x02\x01\x00\x00" ++ zero16, .want = "BadMagic" },
+        .{ .bytes = "sm10\x03\x01\x00\x00" ++ zero16, .want = "UnsupportedVersion" },
     };
     for (cases) |cs| {
         if (SparseMap.deserialize(gpa, cs.bytes)) |z| {

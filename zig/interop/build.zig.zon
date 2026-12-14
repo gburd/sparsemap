@@ -2,7 +2,7 @@
     .name = .sparsemap_interop,
     .version = "5.9.0",
     .fingerprint = 0x76033f64f28acf08,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .sparsemap = .{ .path = ".." },
     },

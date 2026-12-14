@@ -12,7 +12,7 @@ const testing = std.testing;
 const cmap = @import("cmap.zig");
 const c = cmap.c;
 
-const enospc: c_int = @intFromEnum(std.posix.E.NOSPC);
+const enospc: c_int = @backingInt(std.posix.E.NOSPC);
 
 fn errno() c_int {
     return std.c._errno().*;
