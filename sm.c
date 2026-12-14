@@ -4097,8 +4097,9 @@ sm_create(size_t size)
 	size_t padding;
 	sm_t *map;
 
-	if (size == 0) {
-		size = 1024;
+	/* Size 0 is the empty map: just the 8-byte header. */
+	if (size < SM_SIZEOF_OVERHEAD) {
+		size = SM_SIZEOF_OVERHEAD;
 	}
 
 	/* Round up to an 8-byte boundary so the data region we allocate
@@ -4114,15 +4115,13 @@ sm_create(size_t size)
 
 	map = (sm_t *)__sm_alloc_zero(total_size);
 	if (map) {
-		uint8_t *data = (uint8_t *)(((uintptr_t)map + sizeof(sm_t)) &
+		/* The block is already zeroed, which is the empty map, so set
+		 * the fields directly rather than through sm_init, whose
+		 * sm_clear would zero the buffer a second time. */
+		map->m_data = (uint8_t *)(((uintptr_t)map + sizeof(sm_t)) &
 		    ~(uintptr_t)7);
-		sm_init(map, data, size);
-		/*
-		 * sm_init tags the map as SM_WRAPPED (caller-supplied
-		 * buffer); override here because the buffer is contiguous with the
-		 * struct and we own both.
-		 */
-		__sm_set_kind(map, SM_OWNED_CONTIGUOUS);
+		map->m_data_used = SM_SIZEOF_OVERHEAD;
+		__sm_set_cap_kind(map, size, SM_OWNED_CONTIGUOUS);
 		__sm_when_diag(
 		    { __sm_assert(IS_8_BYTE_ALIGNED(map->m_data)); });
 	}
@@ -4168,29 +4167,17 @@ sm_free(sm_t *map)
 sm_t *
 sm_owned_copy(const sm_t *map)
 {
-	size_t cap;
-	sm_t *out;
 	if (map == NULL) {
 		return (NULL);
 	}
-	cap = sm_get_capacity(map);
-	out = sm_create(cap);
-	if (out == NULL) {
-		return (NULL);
-	}
-	out->m_data_used = map->m_data_used;
-	/* m_capacity is already cap; lineage is SM_OWNED_CONTIGUOUS. */
-	if (cap > 0 && map->m_data != NULL) {
-		memcpy(out->m_data, map->m_data, cap);
-	}
-	return (out);
+	return (sm_copy(map));
 }
 
 /**
  * @brief Creates a copy of the given sparse map.
  *
- * This function duplicates the provided sparse map, allocating a new sparse
- * map instance with the same capacity and copying over the used data.
+ * This function duplicates the provided sparse map into a new map sized
+ * to hold exactly its used bytes.
  *
  * @param[in] other The sparse map to be copied.
  * @return A pointer to the newly created sparse map that is a copy of the input,
@@ -4199,20 +4186,28 @@ sm_owned_copy(const sm_t *map)
 sm_t *
 sm_copy(const sm_t *other)
 {
-	size_t cap;
+	size_t used;
 	sm_t *map;
 	if (other == NULL) {
 		errno = EINVAL;
 		return (NULL);
 	}
-	cap = sm_get_capacity(other);
-	map = sparsemap(cap);
-	if (map) {
-		__sm_set_cap_kind(map, cap, SM_OWNED_CONTIGUOUS);
-		map->m_data_used = other->m_data_used;
-		if (cap > 0) {
-			memcpy(map->m_data, other->m_data, cap);
-		}
+	/* The copy has the source's capacity, so it can absorb the same
+	 * mutations, but only the bytes in use (as sm_get_size counts them,
+	 * without storing that count into the const source) are copied; the
+	 * rest of the fresh block is already zero.  A map with fewer used
+	 * bytes than the header (a fresh sm_wrap, a buffer under 8 bytes)
+	 * is empty, and so is the zeroed copy. */
+	used = 0;
+	if (__sm_cap(other) >= SM_SIZEOF_OVERHEAD &&
+	    other->m_data_used >= SM_SIZEOF_OVERHEAD) {
+		used = __sm_is_small(other) ? other->m_data_used
+		                            : __sm_get_size_impl(other);
+	}
+	map = sm_create(__sm_cap(other) > used ? __sm_cap(other) : used);
+	if (map != NULL && used >= SM_SIZEOF_OVERHEAD) {
+		memcpy(map->m_data, other->m_data, used);
+		map->m_data_used = used;
 	}
 	return (map);
 }
@@ -4924,6 +4919,24 @@ sm_set_data_size(sm_t *map, uint8_t *data, const size_t size)
 	__sm_when_diag(
 	    { __sm_assert(0 && "unknown sparsemap allocation lineage"); });
 	return (NULL);
+}
+
+/*
+ * Shrink a map the library just built (sm_union, sm_copy and the rest
+ * reserve their worst case) to exactly its used bytes, so a result
+ * costs what it holds.  A failed shrink keeps the larger block, which
+ * is still a valid map.
+ */
+static sm_t *
+__sm_fit(sm_t *map)
+{
+	sm_t *m;
+	if (map == NULL || __sm_kind(map) != SM_OWNED_CONTIGUOUS ||
+	    map->m_data_used >= __sm_cap(map)) {
+		return (map);
+	}
+	m = sm_set_data_size(map, NULL, map->m_data_used);
+	return (m != NULL ? m : map);
 }
 
 /* -------------------------------------------------------------------
@@ -6240,6 +6253,35 @@ __sm_add_c(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 	return (__sm_add_dispatch(map, idx, cur));
 }
 
+/*
+ * The capacity sm_add_grow() and sm_add_grow_cursor() grow `map` to
+ * after an add of `idx` failed with ENOSPC: half again, and at least 128
+ * bytes more.  128 covers the most a single add can ask for, an RLE chunk
+ * separated around the new bit (three chunk starts and six words, plus
+ * the 8 bytes of slack SM_ENOUGH_SPACE keeps), so one grow always lets
+ * the retry succeed.  Growing by a fraction of the size keeps a build
+ * of n members at O(n) amortized copies while a small map stays small:
+ * the old 4 KiB floor gave a three-member map a 4 KiB buffer.
+ */
+static size_t
+__sm_grow_cap(const sm_t *map, uint64_t idx)
+{
+	const size_t cap = __sm_cap(map);
+	const size_t step = cap / 2;
+	size_t want = cap + (step > 128 ? step : 128);
+	/* A small-mode add writes every word up to idx's at once, which can
+	 * be more than one step; make room for all of them. */
+	if (idx < SM_SMALL_MAX_BITS &&
+	    (__sm_is_small(map) || sm_is_empty(map))) {
+		const size_t need = SM_SIZEOF_OVERHEAD +
+		    ((size_t)(idx / 64) + 1) * sizeof(uint64_t);
+		if (want < need) {
+			want = need;
+		}
+	}
+	return (want);
+}
+
 uint64_t
 sm_add_grow(sm_t **mapp, uint64_t idx)
 {
@@ -6254,10 +6296,7 @@ sm_add_grow(sm_t **mapp, uint64_t idx)
 	if (rc != SM_IDX_MAX || errno != ENOSPC)
 		return (rc);
 
-	/* ENOSPC: grow geometrically with a 4 KiB floor. */
-	new_cap = sm_get_capacity(m) * 2;
-	if (new_cap < 4096)
-		new_cap = 4096;
+	new_cap = __sm_grow_cap(m, idx);
 	grown = sm_set_data_size(m, NULL, new_cap);
 	if (grown == NULL)
 		return (SM_IDX_MAX);
@@ -6279,10 +6318,7 @@ sm_add_grow_cursor(sm_t **mapp, uint64_t idx, sm_cursor_t *cur)
 	if (rc != SM_IDX_MAX || errno != ENOSPC)
 		return (rc);
 
-	/* ENOSPC: grow geometrically with a 4 KiB floor. */
-	new_cap = sm_get_capacity(m) * 2;
-	if (new_cap < 4096)
-		new_cap = 4096;
+	new_cap = __sm_grow_cap(m, idx);
 	grown = sm_set_data_size(m, NULL, new_cap);
 	if (grown == NULL)
 		return (SM_IDX_MAX);
@@ -7704,7 +7740,7 @@ sm_offset(const sm_t *map, ssize_t offset)
 		sm_free(m);
 		if (r != NULL)
 			__sm_try_demote(r);
-		return (r);
+		return (__sm_fit(r));
 	}
 
 	/* offset == 0: just copy */
@@ -8125,7 +8161,7 @@ sm_offset(const sm_t *map, ssize_t offset)
 	/* Coalesce adjacent chunks where possible */
 	__sm_coalesce_map(result);
 
-	return (result);
+	return (__sm_fit(result));
 }
 
 /* -------------------------------------------------------------------
@@ -9874,7 +9910,7 @@ sm_xor(const sm_t *a, const sm_t *b)
 		return (NULL);
 	}
 	__sm_try_demote(r);
-	return (r);
+	return (__sm_fit(r));
 }
 
 sm_t *
@@ -9948,7 +9984,7 @@ sm_extract_range(const sm_t *map, uint64_t lo, uint64_t hi)
 		return (NULL);
 	}
 	__sm_try_demote(r);
-	return (r);
+	return (__sm_fit(r));
 }
 
 size_t
@@ -9974,12 +10010,50 @@ sm_create_singleton(uint64_t idx)
 		errno = EINVAL;
 		return (NULL);
 	}
-	m = sm_create(1024);
-	if (m && sm_add(m, idx) == SM_IDX_MAX) {
-		sm_free(m);
-		return (NULL);
+	/* Lay the one member down directly, in the form sm_add picks: the
+	 * small body (header and every word up to idx's) when it is no
+	 * larger than one sparse chunk (count, start, descriptor and one
+	 * payload word, 32 bytes), else that chunk. */
+	{
+		const size_t chunk = SM_SIZEOF_OVERHEAD * 2 +
+		    2 * sizeof(__sm_bitvec_t);
+		const size_t nw = (size_t)(idx / 64) + 1;
+		const size_t small = idx < SM_SMALL_MAX_BITS
+		    ? SM_SIZEOF_OVERHEAD + nw * sizeof(uint64_t)
+		    : SIZE_MAX;
+		const uint64_t bit = (uint64_t)1 << (idx % 64);
+		if (small <= chunk) {
+			m = sm_create(small);
+			if (m != NULL) {
+				__sm_small_set_header(m, nw);
+				__sm_small_words(m)[nw - 1] = bit;
+				m->m_data_used = small;
+			}
+			return (m);
+		}
+		m = sm_create(chunk);
+		if (m != NULL) {
+			const uint64_t start = idx - idx % SM_CHUNK_MAX_CAPACITY;
+			const size_t slot = (size_t)(idx - start) / 64;
+			uint8_t *p = __sm_get_chunk_data(m, 0);
+			__sm_bitvec_t desc = 0;
+			size_t s;
+			/* Every slot ZEROS (a full window, as the writers lay a
+			 * new chunk down), the member's slot MIXED. */
+			for (s = 0; s < SM_FLAGS_PER_INDEX; s++) {
+				SM_CHUNK_SET_FLAGS(desc, s, s == slot
+				        ? SM_PAYLOAD_MIXED
+				        : SM_PAYLOAD_ZEROS);
+			}
+			__sm_set_chunk_count(m, 1);
+			__sm_store_idx(p, start);
+			__sm_store_u64(p + SM_SIZEOF_OVERHEAD, desc);
+			__sm_store_u64(p + SM_SIZEOF_OVERHEAD +
+			        sizeof(__sm_bitvec_t), bit);
+			m->m_data_used = chunk;
+		}
+		return (m);
 	}
-	return (m);
 }
 
 sm_t *
@@ -10004,9 +10078,9 @@ sm_create_from_range(uint64_t lo, uint64_t hi)
 			sm_free(grown);
 			return (NULL);
 		}
-		return (grown);
+		return (__sm_fit(grown));
 	}
-	return (m);
+	return (__sm_fit(m));
 }
 
 sm_t *
@@ -10015,14 +10089,14 @@ sm_create_from_array(const uint64_t *arr, size_t n)
 	sm_t *m;
 	if ((arr == NULL && n > 0) || __sm_holds_idx_max(arr, n))
 		return (NULL);
-	m = sm_create(1024);
+	m = sm_create(0);
 	if (m == NULL)
 		return (NULL);
 	if (!sm_add_many_grow(&m, arr, n)) {
 		sm_free(m);
 		return (NULL);
 	}
-	return (m);
+	return (__sm_fit(m));
 }
 
 uint64_t
@@ -10258,7 +10332,7 @@ __sm_replace_buffer(sm_t *dst, sm_t *result)
 	}
 	result_size = result->m_data_used;
 	if (__sm_cap(dst) < result_size) {
-		sm_t *grown = sm_set_data_size(dst, NULL, result_size + 64);
+		sm_t *grown = sm_set_data_size(dst, NULL, result_size);
 		if (grown == NULL) {
 			sm_free(result);
 			return (NULL);
@@ -11079,7 +11153,7 @@ sm_intersection(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 }
 
 /**
@@ -11526,7 +11600,7 @@ sm_difference(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 }
 
 /**
@@ -11970,7 +12044,7 @@ sm_union(const sm_t *a, const sm_t *b)
 	}
 
 	__sm_try_demote(result);
-	return (result);
+	return (__sm_fit(result));
 
 fail:
 	sm_free(result);

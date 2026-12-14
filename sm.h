@@ -630,7 +630,9 @@ typedef struct sm_locator {
  * compatibility, which is equivalent for this lineage).  The buffer can
  * later be grown via sm_set_data_size(map, NULL, new_size).
  *
- * @param[in] size  Buffer size in bytes (0 selects a 1024-byte default).
+ * @param[in] size  Buffer size in bytes.  0 (or any size below 8) makes
+ *                  the 8-byte empty map; grow it with sm_add_grow() or
+ *                  sm_set_data_size().
  * @returns A new sparsemap, or NULL on allocation failure.
  *
  * Example:
@@ -986,7 +988,7 @@ uint64_t sm_add(sm_t *map, uint64_t idx);
  *         rc = sm_add(m, idx);
  *     }
  *
- * On ENOSPC, doubles the buffer (with a 4 KiB floor) and retries.
+ * On ENOSPC, grows the buffer by half (at least 128 bytes) and retries.
  * If the grow succeeds but the retry still ENOSPCs, returns
  * SM_IDX_MAX and leaves *map valid (and possibly grown).  Any other
  * failure is returned without growing: \a idx == SM_IDX_MAX gives
