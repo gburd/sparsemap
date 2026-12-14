@@ -230,8 +230,12 @@ hegel_run_test(hegel_session *s, void (*fn)(hegel_test_case *, void *),
 		return (out);
 	hegel_settings_set_test_cases(ctx, set,
 	    settings ? settings->max_examples : 200);
-	/* Deterministic, no on-disk example database (tests are hermetic). */
-	hegel_settings_set_database(ctx, set, "");
+	/* Deterministic, no on-disk example database (tests are hermetic):
+	 * an empty path disables it, as NULL would select the default. */
+	{
+		const hegel_string_t none = { "", 0 };
+		hegel_settings_set_database(ctx, set, &none);
+	}
 	hegel_settings_set_derandomize(ctx, set, true);
 	if (settings && settings->have_seed)
 		hegel_settings_set_seed(ctx, set, settings->seed, true);
@@ -261,7 +265,10 @@ hegel_run_test(hegel_session *s, void (*fn)(hegel_test_case *, void *),
 			/* Body returned normally: property held. */
 			hegel_mark_complete(ctx, tc, HEGEL_STATUS_VALID, NULL);
 		} else {
-			hegel_mark_complete(ctx, tc, st.status, st.origin);
+			hegel_string_t origin = { st.origin,
+				st.origin ? strlen(st.origin) : 0 };
+			hegel_mark_complete(ctx, tc, st.status,
+			    st.origin ? &origin : NULL);
 		}
 		hegel_cur = NULL;
 		hegel_test_case_free(ctx, tc);
@@ -280,11 +287,12 @@ hegel_run_test(hegel_session *s, void (*fn)(hegel_test_case *, void *),
 				if (hegel_run_result_failure(ctx, result, i, &f) !=
 				    HEGEL_OK)
 					continue;
-				const char *origin = NULL;
+				hegel_string_t origin = { NULL, 0 };
 				hegel_failure_origin(ctx, f, &origin);
 				fprintf(stderr,
-				    "  counterexample: %s\n",
-				    origin ? origin : "(no origin)");
+				    "  counterexample: %.*s\n",
+				    origin.data ? (int)origin.len : 11,
+				    origin.data ? origin.data : "(no origin)");
 				hegel_failure_free(ctx, f);
 			}
 		}

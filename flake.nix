@@ -2,10 +2,11 @@
   description = "Sparse, compressed bitmap library (C, MIT-licensed).";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.05";
-    # A newer channel for tools absent from 24.05: `ty` (Astral's Python
-    # type checker, used by the python/ binding's checks) and a current
-    # maturin/uv.  Kept separate so the stable base is unchanged.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # A newer channel for tools that move faster than the stable release:
+    # `ty` (Astral's Python type checker, used by the python/ binding's
+    # checks) and a current maturin/uv.  Kept separate so the stable base
+    # is unchanged.
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     utils.url = "github:numtide/flake-utils";
   };
@@ -20,8 +21,8 @@
             overlays = [];
             config.allowUnfree = true;
           };
-          # Newer channel for tools absent from 24.05 (ty, current
-          # maturin/uv) used by the python/ binding.
+          # Newer channel for the python/ binding's tools (ty, current
+          # maturin/uv).
           pkgsUnstable = import nixpkgs-unstable {
             inherit system;
             config.allowUnfree = true;
@@ -30,10 +31,11 @@
           # in-process FFI -- a prebuilt libhegel shared object plus the
           # tagged <hegel.h>.  No server, no libcbor/zlib (this replaces
           # the deprecated gburd/hegel-c socket client).  Pinned to the
-          # v0.30.3 release; the property tests link -lhegel against it.
-          hegelVersion = "v0.30.3";
+          # libhegel-v0.47.1 release; the property tests link -lhegel
+          # against it.
+          hegelVersion = "libhegel-v0.47.1";
           hegelAsset = {
-            "x86_64-linux"   = { f = "libhegel-linux-amd64.so";    h = "sha256-sN6OXYTMhN8QjBMfLo6Mzq8zkMIB0zr/ExKCifxuHgI="; };
+            "x86_64-linux"   = { f = "libhegel-linux-amd64.so";    h = "sha256-KAdTUzpH9LImz5Zl9N5So1ViqpkYGU217W25dgjLYRM="; };
             "aarch64-linux"  = { f = "libhegel-linux-arm64.so";    h = null; };
             "x86_64-darwin"  = { f = "libhegel-darwin-arm64.dylib"; h = null; };
             "aarch64-darwin" = { f = "libhegel-darwin-arm64.dylib"; h = null; };
@@ -42,10 +44,10 @@
             if (hegelAsset ? ${system}) && (hegelAsset.${system}.h != null)
             then
               let a = hegelAsset.${system};
-                  soName = if pkgs.stdenv.isDarwin then "libhegel.dylib" else "libhegel.so";
+                  soName = if pkgs.stdenv.hostPlatform.isDarwin then "libhegel.dylib" else "libhegel.so";
                   header = pkgs.fetchurl {
                     url = "https://raw.githubusercontent.com/hegeldev/hegel-rust/${hegelVersion}/hegel-c/include/hegel.h";
-                    hash = "sha256-zmldwtgH+yF9Ung1HRMaffb3pv+GCLfUJy9m6Xd0sno=";
+                    hash = "sha256-ahb09ykHHiJP0Ojv1lbTPxVewM1QCxOvETrxs9P+YKg=";
                   };
                   so = pkgs.fetchurl {
                     url = "https://github.com/hegeldev/hegel-rust/releases/download/${hegelVersion}/${a.f}";
@@ -102,10 +104,13 @@
             # Rust port (ports/rust) + Python binding (python/).  The
             # binding is a PyO3 wheel over the Rust crate, built by
             # maturin under uv.  `ty` (Astral's type checker) gates the
-            # python/ checks and is not in 24.05, so it and a current
-            # maturin/uv come from nixpkgs-unstable; cargo/rustc from 24.05.
+            # python/ checks; it and a current maturin/uv come from
+            # nixpkgs-unstable, cargo/rustc (with clippy and rustfmt for
+            # the lint gate) from the stable release.
             cargo
             rustc
+            clippy
+            rustfmt
             pkgsUnstable.uv
             pkgsUnstable.maturin
             pkgsUnstable.ty
