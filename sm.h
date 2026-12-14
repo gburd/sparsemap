@@ -1119,7 +1119,7 @@ size_t sm_rank(sm_t *map, uint64_t x, uint64_t y, bool value);
  *
  * O(chunks): whole chunks are skipped by their population count; only
  * the chunk holding the answer is scanned, one 64-bit word at a time.
- * A small-set map (every member below 1024) is answered from its words.
+ * A small-set map (every member below 4096) is answered from its words.
  *
  * @param[in] map    The sparsemap to query (NULL is the empty map).
  * @param[in] n      Number of matching bits to skip (0 = first match).

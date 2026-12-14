@@ -573,7 +573,7 @@ const wire = struct {
     const version: u8 = 2;
     const flag_le: u8 = 0x01;
     const small_flag: u64 = 1 << 63;
-    const small_max_words = 16;
+    const small_max_words = 64;
     const rle_mask: u64 = 0xC000_0000_0000_0000;
     const rle_field: u64 = 0x7FFF_FFFF;
     /// The C 5.9 writer splits runs into RLE chunks of at most this many
@@ -611,12 +611,18 @@ fn decodeSmall(b: *Builder, r: *wire.Reader, head: u64) DecodeError!void {
     const n = head & 0xFFFF_FFFF;
     if (n > wire.small_max_words) return error.Corrupt;
     if (r.body.len - r.pos != n * 8) return error.Corrupt;
-    var words: [wire.small_max_words]u64 = undefined;
+    var words: [wire.small_max_words]u64 = @splat(0);
     for (words[0..@intCast(n)]) |*w| w.* = r.word().?;
     if (n > 0 and words[@intCast(n - 1)] == 0) return error.Corrupt;
-    var win: Window = @splat(0);
-    @memcpy(win[0..@intCast(n)], words[0..@intCast(n)]);
-    try b.pushWindow(0, &win);
+    // The words span up to wire.small_max_words / window_words windows;
+    // pushWindow drops an empty one.
+    var at: usize = 0;
+    while (at < n) : (at += window_words) {
+        var win: Window = @splat(0);
+        const end = @min(@as(usize, @intCast(n)), at + window_words);
+        @memcpy(win[0 .. end - at], words[at..end]);
+        try b.pushWindow(@as(u64, at) * 64, &win);
+    }
 }
 
 /// Decode `count` chunks with the C sm_validate rules.

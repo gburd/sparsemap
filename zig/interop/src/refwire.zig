@@ -72,7 +72,7 @@ pub fn decodeRuns(gpa: std.mem.Allocator, bytes: []const u8, out: *std.ArrayList
     const head = try word(bytes, 0, endian);
     if (head >> 63 != 0) {
         const n: usize = @intCast(head & 0xffff_ffff);
-        if (n > 16 or header_len + 8 + n * 8 != bytes.len) return error.Corrupt;
+        if (n > 64 or header_len + 8 + n * 8 != bytes.len) return error.Corrupt;
         for (0..n) |i| try rl.pushWord(@as(u65, i) * 64, try word(bytes, 1 + i, endian));
         return;
     }

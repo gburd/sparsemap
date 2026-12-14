@@ -5,6 +5,47 @@ Notable changes per release.  The Rust port keeps its own log in
 across the C library, the Rust crate and the Python binding, so a
 release exists even where one of them is functionally unchanged.
 
+## Unreleased
+
+### Changed
+
+- **Small-set mode reaches 4096 bits (64 words), up from 1024.**  A set
+  whose largest member is below 4096 is stored as a bare word array
+  behind the 8-byte header, the same bytes as a PostgreSQL `Bitmapset`
+  with the same largest member, whenever that is no larger than the
+  chunk form.  **Readers through 5.10.0 refuse a small body of 17 to 64
+  words**, in C (`sm_validate`, `sm_open`, `sm_deserialize`), the Rust
+  crate and the Zig port; files written by 5.10.0 and earlier still
+  load.  The wire-format version stays 2.
+- **Results and constructors are sized to what they hold.**
+  `sm_create(0)` is the 8-byte empty map (was 1024 bytes); the set
+  operations, `sm_offset`, `sm_extract_range` and the `sm_create_*`
+  constructors return a map at exact fit; `sm_copy` copies only the used
+  bytes; `sm_add_grow` grows by half, at least 128 bytes (was doubling
+  with a 4 KiB floor).  A non-growing `sm_add` on a fresh result now
+  usually fails with ENOSPC; use `sm_add_grow`.
+- **`sm_add` and `sm_remove` no longer refuse calls that need no room.**
+  A remove that empties a word or a chunk, or an add into an existing
+  payload word, now succeeds in an exact-fit buffer.
+
+### Performance
+
+Two small maps are compared and combined word by word, and the run
+iterator no longer clears 16 KiB on every two-map query.  Instructions
+per call against PostgreSQL's `bitmapset.c`, both at `-O2`, for a
+three-member set in one word (callgrind):
+
+| | Bitmapset | 5.10.0 | now |
+|---|---|---|---|
+| `sm_equals` | 22 | 34,309 | 125 |
+| `sm_is_subset` | 23 | 34,154 | 81 |
+| `sm_union` + free | 188 | 9,043 | 424 |
+| `sm_add` of a member | 28 | 148 | 73 |
+| `sm_create_singleton` + free | 273 | 758 | 223 |
+
+`sm_contains` and iteration are unchanged (34 and 238 instructions
+against 19 and 104).
+
 ## 5.10.0
 
 A correctness release, and the first with a native Zig port.  Every fix

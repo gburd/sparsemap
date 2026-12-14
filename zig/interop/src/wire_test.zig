@@ -255,7 +255,7 @@ const hostile = [_]Hostile{
     .{ .name = "chunk count short", .head = 1, .body = &.{ 0, all_ones, w, all_ones } },
     .{ .name = "missing payload word", .head = 1, .body = &.{ 0, 0b10 } },
     .{ .name = "huge chunk count", .head = 1 << 57, .body = &.{ 0, all_ones } },
-    .{ .name = "small set: 17 words", .head = (1 << 63) | 17, .body = &(.{1} ** 17) },
+    .{ .name = "small set: 65 words", .head = (1 << 63) | 65, .body = &(.{1} ** 65) },
     .{ .name = "small set: count past the end", .head = (1 << 63) | 3, .body = &.{ 1, 2 } },
     .{ .name = "small set: trailing bytes", .head = (1 << 63) | 1, .body = &.{ 1, 2 } },
 };
@@ -339,6 +339,7 @@ test "valid hand-built streams near the top decode identically" {
         .{ .name = "top single bit", .head = 1, .body = &.{ top_base, 0b10, 1 } },
         .{ .name = "rle capacity > length", .head = 1, .body = &.{ 0, rleDesc(3 * w, 5000) } },
         .{ .name = "small set from bit 0", .head = (1 << 63) | 2, .body = &.{ 1 | (1 << 63), 1 << 6 } },
+        .{ .name = "small set across two windows", .head = (1 << 63) | 64, .body = &(.{0} ** 31 ++ .{ 1 << 9, h.max_u64 } ++ .{0} ** 30 ++ .{1 << 63}) },
         // C 5.9 drops empty chunks before it validates, so these decode
         // to the empty map on both sides (the Rust port rejects the
         // zero-capacity one; C is the reference).

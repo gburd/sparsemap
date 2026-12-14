@@ -782,9 +782,19 @@ test "deserialize reads the C small-set body" {
     try header(&b, 1 << 63);
     var e = try decode(b.items);
     e.deinit();
+    // 64 words, past one window: bit 0 of each word is a member.
     b.clearRetainingCapacity();
-    try header(&b, (1 << 63) | 17);
-    for (0..17) |_| try putWord(&b, 1);
+    try header(&b, (1 << 63) | 64);
+    for (0..64) |_| try putWord(&b, 1);
+    var w = try decode(b.items);
+    try testing.expectEqual(@as(u64, 64), w.cardinality());
+    try testing.expect(w.contains(63 * 64));
+    try testing.expect(w.contains(32 * 64));
+    try testing.expect(!w.contains(32 * 64 + 1));
+    w.deinit();
+    b.clearRetainingCapacity();
+    try header(&b, (1 << 63) | 65);
+    for (0..65) |_| try putWord(&b, 1);
     try expectReject(b.items, error.Corrupt);
     b.clearRetainingCapacity();
     try header(&b, (1 << 63) | 4);

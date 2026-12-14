@@ -39,7 +39,7 @@ sits below the chunk layer entirely:
   behind the same 8-byte header the chunk form uses, so a near-zero set
   carries none of the per-chunk addressing overhead.  `{0}` and
   `{0..63}` are 16 bytes; `{5, 70}` is 24.  A map stays in small mode
-  while its largest index is below a small cap (1024 bits) and
+  while its largest index is below a small cap (4096 bits) and
   **transitions automatically to chunk mode** when an index grows past
   it, then **demotes back** when removals bring the set back down.  The
   switch is invisible to every public function and to the wire format.
