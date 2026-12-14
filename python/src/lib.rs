@@ -177,7 +177,7 @@ impl PySparseMap {
             return Ok(self.inner.contains(idx));
         }
         // out of universe ints read as absent to match builtin set semantics
-        if item.downcast::<PyInt>().is_ok() {
+        if item.cast::<PyInt>().is_ok() {
             return Ok(false);
         }
         Err(PyTypeError::new_err(

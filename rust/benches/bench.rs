@@ -8,8 +8,9 @@
 //! (a sparse random map and a dense run map) so the two ports can be
 //! compared apples-to-apples.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use sparsemap::SparseMap;
+use std::hint::black_box;
 
 fn random_map(n: u64, span: u64, seed: u64) -> SparseMap {
     let mut s = seed;

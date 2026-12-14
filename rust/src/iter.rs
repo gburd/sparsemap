@@ -165,7 +165,7 @@ impl SparseMap {
         let mut bv = BitVec::repeat(false, len);
         // Walk the set bits (sparse) and stamp those inside the window.
         // iter() yields ascending indices, so we can stop once we pass hi.
-        for b in self.iter() {
+        for b in self {
             if b < lo {
                 continue;
             }
