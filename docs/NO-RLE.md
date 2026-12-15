@@ -93,8 +93,9 @@ small mode:  [ 0x8000...00 | nwords : 8 bytes ][ word[0] ][ word[1] ] ... [ word
 ```
 
 A chunk count never approaches 2^63, so the top bit is free.  The cap is
-`SM_SMALL_MAX_WORDS = 16` words (1024 bits); above that the map is always
-in chunk mode.  A small-mode add prefers the chunk form whenever it is
+`SM_SMALL_MAX_WORDS = 64` words (4096 bits, two chunk windows); above
+that the map is always in chunk mode.  Readers through 5.10.0 refuse a
+small body of more than 16 words.  A small-mode add prefers the chunk form whenever it is
 smaller *and* fits in the current buffer in place; if a tight buffer
 would force a grow just to shrink the representation, the map stays in
 the small form rather than reallocating.  So the small form is normally
