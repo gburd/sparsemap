@@ -405,7 +405,7 @@ typedef struct {
 } __sm_chunk_t;
 
 typedef struct {
-	size_t rem;
+	__sm_bitvec_t rem;
 	size_t pos;
 } __sm_chunk_rank_t;
 
@@ -616,8 +616,9 @@ typedef struct {
 		}                                                    \
 	} while (0)
 
-#define SM_CHUNK_GET_FLAGS(data, at) \
-	((((data)) & ((__sm_bitvec_t)SM_FLAG_MASK << ((at) * 2))) >> ((at) * 2))
+#define SM_CHUNK_GET_FLAGS(data, at)                                  \
+	((size_t)((((data)) & ((__sm_bitvec_t)SM_FLAG_MASK << ((at) * 2))) >> \
+	    ((at) * 2)))
 #define SM_CHUNK_SET_FLAGS(data, at, to)                                    \
 	((data) = ((data) & ~((__sm_bitvec_t)SM_FLAG_MASK << ((at) * 2))) | \
 	        ((__sm_bitvec_t)(to) << ((at) * 2)))
@@ -698,7 +699,7 @@ __sm_chunk_rle_get_capacity(const __sm_chunk_t *chunk)
 	__sm_bitvec_t w =
 	    chunk->m_data[0] & (__sm_bitvec_t)SM_RLE_CAPACITY_MASK;
 	w >>= 31;
-	return (w);
+	return ((size_t)w); /* a 31-bit field */
 }
 
 /**
@@ -744,7 +745,7 @@ __sm_chunk_rle_get_length(const __sm_chunk_t *chunk)
 {
 	const __sm_bitvec_t w =
 	    chunk->m_data[0] & (__sm_bitvec_t)SM_RLE_LENGTH_MASK;
-	return (w);
+	return ((size_t)w); /* a 31-bit field */
 }
 
 /**
@@ -1428,7 +1429,7 @@ static int
 __sm_chunk_clr_bit(const __sm_chunk_t *chunk, const uint64_t idx, size_t *pos)
 {
 	__sm_bitvec_t w;
-	const size_t bv = idx / SM_BITS_PER_VECTOR;
+	const size_t bv = (size_t)(idx / SM_BITS_PER_VECTOR);
 
 	__sm_assert(bv < SM_FLAGS_PER_INDEX);
 
@@ -1495,7 +1496,7 @@ static int
 __sm_chunk_set_bit(const __sm_chunk_t *chunk, const uint64_t idx, size_t *pos)
 {
 	/* Where in the descriptor does this idx fall, which flag should we examine? */
-	const size_t bv = idx / SM_BITS_PER_VECTOR;
+	const size_t bv = (size_t)(idx / SM_BITS_PER_VECTOR);
 	__sm_bitvec_t w;
 	__sm_assert(bv < SM_FLAGS_PER_INDEX);
 	__sm_assert(__sm_chunk_is_rle(chunk) == false);
@@ -3510,8 +3511,10 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 
 	if (state == 0) {
 		/* To unset, change the flag at the position of the idx to "mixed" ... */
-		const size_t vec_idx = (idx - aligned_idx) / SM_BITS_PER_VECTOR;
-		const size_t bit_pos = (idx - aligned_idx) % SM_BITS_PER_VECTOR;
+		const size_t vec_idx =
+		    (size_t)((idx - aligned_idx) / SM_BITS_PER_VECTOR);
+		const size_t bit_pos =
+		    (size_t)((idx - aligned_idx) % SM_BITS_PER_VECTOR);
 		SM_CHUNK_SET_FLAGS(pivot_chunk.m_data[0], vec_idx,
 		    SM_PAYLOAD_MIXED);
 		/* and clear only the bit at that index in this chunk. */
@@ -3590,8 +3593,8 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 			__sm_assert(amt_over < SM_CHUNK_MAX_CAPACITY);
 			if (amt_over > 0) {
 				/* The index of the first 0 bit. */
-				const size_t first_zero =
-				    SM_CHUNK_MAX_CAPACITY - amt_over;
+				const size_t first_zero = (size_t)(
+				    SM_CHUNK_MAX_CAPACITY - amt_over);
 				const size_t bv =
 				    first_zero / SM_BITS_PER_VECTOR;
 				/* Shorten the pivot chunk because it extends beyond the end of the run ... */
@@ -3693,10 +3696,10 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 			/* Are we setting a bit beyond the length where we partially overlap? */
 			if (state == 1 &&
 			    idx - sep->target.start > sep->target.length) {
-				const size_t vec_idx =
-				    (idx - aligned_idx) / SM_BITS_PER_VECTOR;
-				const size_t bit_pos =
-				    (idx - aligned_idx) % SM_BITS_PER_VECTOR;
+				const size_t vec_idx = (size_t)((idx - aligned_idx) /
+				    SM_BITS_PER_VECTOR);
+				const size_t bit_pos = (size_t)((idx - aligned_idx) %
+				    SM_BITS_PER_VECTOR);
 				const size_t existing_mixed =
 				    __sm_chunk_get_size(&pivot_chunk) /
 				        sizeof(__sm_bitvec_t) -
@@ -3818,10 +3821,10 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 
 			if (state == 1) {
 				/* Change only the flag at the position of the index to "mixed" ... */
-				const size_t vec_idx =
-				    (idx - aligned_idx) / SM_BITS_PER_VECTOR;
-				const size_t bit_pos =
-				    (idx - aligned_idx) % SM_BITS_PER_VECTOR;
+				const size_t vec_idx = (size_t)((idx - aligned_idx) /
+				    SM_BITS_PER_VECTOR);
+				const size_t bit_pos = (size_t)((idx - aligned_idx) %
+				    SM_BITS_PER_VECTOR);
 				SM_CHUNK_SET_FLAGS(pivot_chunk.m_data[0],
 				    vec_idx, SM_PAYLOAD_MIXED);
 				/* and set the bit at that index in this chunk. */
@@ -3876,14 +3879,15 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 			    SM_CHUNK_MAX_CAPACITY) {
 				/* ... we need a run-length encoding (RLE), chunk ... */
 				/* Capacity is set before length to satisfy the invariant */
-				const size_t rle_length =
-				    sep->ex[i].end - sep->ex[i].start + 1;
+				const size_t rle_length = (size_t)(
+				    sep->ex[i].end - sep->ex[i].start + 1);
 				__sm_chunk_set_rle(&lrc);
 				/* ... a few things differ left to right ... */
 				if (i == 0) {
 					/* ... left: extend capacity to the start of the pivot chunk ... */
 					__sm_chunk_rle_set_capacity(&lrc,
-					    aligned_idx - sep->ex[i].start);
+					    (size_t)(aligned_idx -
+					        sep->ex[i].start));
 					/* ... and shift the pivot chunk and start of lr[1] left one vector ... */
 					memmove(
 					    (uint8_t *)((uintptr_t)sep->buf +
@@ -3916,10 +3920,10 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 					 * overruns into the following chunk's index
 					 * range and the sequential walk resolves
 					 * lookups against the wrong chunk. */
-					size_t right_cap =
+					size_t right_cap = (size_t)(
 					    (sep->target.start +
 					        sep->target.capacity) -
-					    sep->ex[i].start;
+					    sep->ex[i].start);
 					if (right_cap >
 					    SM_CHUNK_RLE_MAX_CAPACITY) {
 						right_cap =
@@ -3934,8 +3938,8 @@ __sm_separate_rle_chunk(sm_t *map, __sm_chunk_sep_t *sep, const uint64_t idx,
 				    SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t);
 			} else {
 				/* ... we need a new sparse chunk, how long should it be? ... */
-				const size_t lrl =
-				    sep->ex[i].end - sep->ex[i].start + 1;
+				const size_t lrl = (size_t)(
+				    sep->ex[i].end - sep->ex[i].start + 1);
 				/* ... how many flags can we mark as all ones? ... */
 				if (lrl >= SM_BITS_PER_VECTOR) {
 					/*
@@ -5666,7 +5670,7 @@ sm_contains(const sm_t *map, uint64_t idx, sm_cursor_t *cur)
 	}
 
 	/* Otherwise ask the __sm_chunk_t whether the bit is set. */
-	return (__sm_chunk_is_set(&chunk, idx - start));
+	return (__sm_chunk_is_set(&chunk, (size_t)(idx - start)));
 }
 
 /**
@@ -7903,7 +7907,7 @@ __sm_emit_run(__sm_emitter_t *e, uint64_t lo, uint64_t hi)
 			c[i] = 1;
 		for (bit = lo; bit < head_hi; bit++) {
 			const uint64_t off = bit - chunk_start;
-			const size_t slot = off / SM_BITS_PER_VECTOR;
+			const size_t slot = (size_t)(off / SM_BITS_PER_VECTOR);
 			w[slot] |= (__sm_bitvec_t)1
 			    << (off % SM_BITS_PER_VECTOR);
 		}
@@ -10399,9 +10403,11 @@ sm_t *
 sm_create_from_range(uint64_t lo, uint64_t hi)
 {
 	/* Estimate buffer size: each chunk is at most ~24 bytes; range
-	 * spans (hi-lo)/2048 chunks plus partial-edge chunks. */
-	size_t chunks = (hi - lo) / 2048 + 2;
-	size_t bytes = 32 + chunks * 24;
+	 * spans (hi-lo)/2048 chunks plus partial-edge chunks.  An estimate
+	 * past SIZE_MAX (ILP32) saturates, and sm_create() then fails. */
+	const uint64_t chunks = (hi - lo) / 2048 + 2;
+	size_t bytes = __sm_size_sat(chunks > (UINT64_MAX - 32) / 24 ?
+	    UINT64_MAX : 32 + chunks * 24);
 	sm_t *m = sm_create(bytes < 1024 ? 1024 : bytes);
 	if (m == NULL)
 		return (NULL);
@@ -14254,7 +14260,8 @@ sm_contains_many(const sm_t *map, const uint64_t *idxs, bool *results,
 		/* Answer queries that fall inside this chunk's covered span. */
 		while (q < n && idxs[q] < hi) {
 			results[q] =
-			    __sm_chunk_is_set(&chunk, idxs[q] - (uint64_t)s);
+			    __sm_chunk_is_set(&chunk,
+			        (size_t)(idxs[q] - (uint64_t)s));
 			q++;
 		}
 
@@ -15138,7 +15145,7 @@ sm_contains_cached(const sm_t *map, uint64_t idx, sm_cursor_cached_t *cache)
 			__sm_chunk_t hc;
 			__sm_chunk_init(&hc, hp + SM_SIZEOF_OVERHEAD);
 			return (__sm_chunk_is_set(&hc,
-			    idx - cache->start_idx[w]));
+			    (size_t)(idx - cache->start_idx[w])));
 		}
 	}
 
@@ -15165,5 +15172,5 @@ sm_contains_cached(const sm_t *map, uint64_t idx, sm_cursor_cached_t *cache)
 	if (idx < (uint64_t)start || idx - (uint64_t)start >= cap) {
 		return (false);
 	}
-	return (__sm_chunk_is_set(&chunk, idx - (uint64_t)start));
+	return (__sm_chunk_is_set(&chunk, (size_t)(idx - (uint64_t)start)));
 }
