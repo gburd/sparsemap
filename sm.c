@@ -8055,11 +8055,11 @@ sm_offset(const sm_t *map, ssize_t offset)
 			mag = __sm_offset_abs_start(src_start, offset, &neg);
 			if (neg) {
 				/* Run starts mag bits below 0. */
-				if (rle_len <= (size_t)mag) {
+				if (rle_len <= mag) {
 					goto next_chunk; /* wholly below 0 */
 				}
 				clipped_start = 0;
-				new_len = rle_len - (size_t)mag;
+				new_len = rle_len - (size_t)mag; /* mag < rle_len */
 			} else {
 				clipped_start = mag;
 				new_len = rle_len;
@@ -8070,10 +8070,9 @@ sm_offset(const sm_t *map, ssize_t offset)
 
 			/* Align the start to chunk boundary */
 			aligned_start =
-			    (__sm_idx_t)__sm_get_chunk_aligned_offset(
-			        (size_t)clipped_start);
+			    __sm_get_chunk_aligned_offset(clipped_start);
 			rle_offset_in_chunk =
-			    (size_t)clipped_start - aligned_start;
+			    (size_t)(clipped_start - aligned_start);
 
 			if (rle_offset_in_chunk == 0) {
 				/* Starts on chunk boundary, emit as pure RLE */
@@ -8231,7 +8230,7 @@ sm_offset(const sm_t *map, ssize_t offset)
 			 * `mag` bits, dropping the low bits. */
 			if (!neg) {
 				const uint64_t oa =
-				    __sm_get_chunk_aligned_offset((size_t)mag);
+				    __sm_get_chunk_aligned_offset(mag);
 				out_aligned = oa;
 				intra_shift = (ssize_t)(mag - oa);
 			} else {
