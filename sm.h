@@ -1048,7 +1048,9 @@ uint64_t sm_remove(sm_t *map, uint64_t idx);
 
 /** @brief Count the total number of set bits (cardinality).
  *
- * Equivalent to `sm_rank(map, 0, SM_IDX_MAX, true)`.
+ * Equivalent to `sm_rank(map, 0, SM_IDX_MAX, true)`.  The count is
+ * cached in the map (see m_card_plus1), so a repeat call on an unchanged
+ * map is O(1); the first call after a change counts each chunk.
  *
  * @param[in] map  The sparsemap to query.
  * @returns Number of bits that are set to 1.
