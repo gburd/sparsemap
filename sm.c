@@ -12504,7 +12504,7 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 		__sm_chunk_t s_chunk, d_chunk;
 		__sm_idx_t src_start;
 		size_t mid_off;
-		size_t j;
+		uint64_t j;
 		__sm_chunk_init(&s_chunk, src + SM_SIZEOF_OVERHEAD);
 		__sm_chunk_init(&d_chunk, dst + SM_SIZEOF_OVERHEAD);
 		src_start = __sm_load_idx((const uint8_t *)src);
