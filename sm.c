@@ -7369,15 +7369,15 @@ __sm_append_rle_chunk(sm_t **resultp, __sm_idx_t start, size_t capacity,
 			/* Last chunk is RLE -- check if this new RLE is contiguous */
 			const size_t last_len =
 			    __sm_chunk_rle_get_length(&last_chunk);
-			if ((size_t)last_start + last_len == (size_t)start) {
+			if (last_start + last_len == start) {
 				/* Contiguous: extend the last chunk in place */
 				size_t new_len = last_len + length;
-				size_t new_cap = (size_t)start + capacity -
-				    (size_t)last_start;
+				const uint64_t new_cap = start + capacity -
+				    last_start;
 				if (new_len <= SM_CHUNK_RLE_MAX_LENGTH &&
 				    new_cap <= SM_CHUNK_RLE_MAX_CAPACITY) {
 					__sm_chunk_rle_set_capacity(&last_chunk,
-					    new_cap);
+					    (size_t)new_cap);
 					__sm_chunk_rle_set_length(&last_chunk,
 					    new_len);
 					return (
@@ -7391,11 +7391,11 @@ __sm_append_rle_chunk(sm_t **resultp, __sm_idx_t start, size_t capacity,
 			const size_t last_cap =
 			    __sm_chunk_get_capacity(&last_chunk);
 			if (last_run == last_cap && last_run > 0 &&
-			    (size_t)last_start + last_run == (size_t)start) {
+			    last_start + last_run == start) {
 				/* All-ones sparse chunk contiguous with this RLE: replace sparse with RLE */
 				size_t new_len = last_run + length;
-				size_t new_cap = (size_t)start + capacity -
-				    (size_t)last_start;
+				const uint64_t new_cap = start + capacity -
+				    last_start;
 				if (new_len <= SM_CHUNK_RLE_MAX_LENGTH &&
 				    new_cap <= SM_CHUNK_RLE_MAX_CAPACITY) {
 					/* Rewrite last chunk as RLE in place */
@@ -7435,7 +7435,7 @@ __sm_append_rle_chunk(sm_t **resultp, __sm_idx_t start, size_t capacity,
 					}
 					__sm_chunk_set_rle(&last_chunk);
 					__sm_chunk_rle_set_capacity(&last_chunk,
-					    new_cap);
+					    (size_t)new_cap);
 					__sm_chunk_rle_set_length(&last_chunk,
 					    new_len);
 					return (true);
@@ -7566,22 +7566,21 @@ __sm_append_words_aligned(sm_t **resultp, __sm_idx_t wstart,
 
 /* Append the bits [lo, hi) of the window at wstart, lo < hi <= wstart+2048. */
 static bool
-__sm_append_window_bits(sm_t **resultp, size_t wstart, size_t lo, size_t hi,
-    bool merge, bool *as_rle)
+__sm_append_window_bits(sm_t **resultp, uint64_t wstart, uint64_t lo,
+    uint64_t hi, bool merge, bool *as_rle)
 {
 	__sm_bitvec_t w[32];
+	const size_t end = (size_t)(hi - wstart); /* <= one chunk */
 	size_t b;
 	memset(w, 0, sizeof(w));
-	for (b = lo - wstart; b < hi - wstart; b = (b | 63) + 1) {
-		const size_t e = (hi - wstart) < ((b | 63) + 1) ? hi - wstart :
-		                                                 (b | 63) + 1;
+	for (b = (size_t)(lo - wstart); b < end; b = (b | 63) + 1) {
+		const size_t e = end < ((b | 63) + 1) ? end : (b | 63) + 1;
 		const size_t n = e - b;
 		w[b / 64] |= (n == 64 ? ~(__sm_bitvec_t)0 :
 		                        (((__sm_bitvec_t)1 << n) - 1))
 		    << (b % 64);
 	}
-	return (__sm_append_words_aligned(resultp, (__sm_idx_t)wstart, w,
-	    merge, as_rle));
+	return (__sm_append_words_aligned(resultp, wstart, w, merge, as_rle));
 }
 
 /**
@@ -7596,7 +7595,7 @@ __sm_append_window_bits(sm_t **resultp, size_t wstart, size_t lo, size_t hi,
  * chunks as RLE, a sub-chunk tail as words.
  */
 static bool
-__sm_append_run(sm_t **resultp, size_t lo, size_t hi)
+__sm_append_run(sm_t **resultp, uint64_t lo, uint64_t hi)
 {
 	const size_t max_body = SM_CHUNK_RLE_MAX_BODY;
 	/* Whether the next RLE append may coalesce with the last chunk.  Set
@@ -7608,25 +7607,23 @@ __sm_append_run(sm_t **resultp, size_t lo, size_t hi)
 	if (lo % SM_CHUNK_MAX_CAPACITY != 0) {
 		/* Output is ascending, so only an unaligned head can share a
 		 * window with what came before (e.g. [0,3000) then [3001,..)). */
-		const size_t wstart = lo - lo % SM_CHUNK_MAX_CAPACITY;
-		const size_t head_hi = hi - wstart < SM_CHUNK_MAX_CAPACITY ?
+		const uint64_t wstart = lo - lo % SM_CHUNK_MAX_CAPACITY;
+		const uint64_t head_hi = hi - wstart < SM_CHUNK_MAX_CAPACITY ?
 		    hi :
-		    (size_t)__sm_end(wstart, SM_CHUNK_MAX_CAPACITY);
+		    __sm_end(wstart, SM_CHUNK_MAX_CAPACITY);
 		if (!__sm_append_window_bits(resultp, wstart, lo, head_hi,
 		        true, &coalesce))
 			return (false);
 		lo = head_hi;
 	}
 	while (hi - lo >= SM_CHUNK_MAX_CAPACITY) {
-		size_t full = ((hi - lo) / SM_CHUNK_MAX_CAPACITY) *
+		const uint64_t whole = ((hi - lo) / SM_CHUNK_MAX_CAPACITY) *
 		    SM_CHUNK_MAX_CAPACITY;
-		if (full > max_body)
-			full = max_body;
+		const size_t full =
+		    whole > max_body ? max_body : (size_t)whole;
 		if (!(coalesce ?
-		            __sm_append_rle_chunk(resultp, (__sm_idx_t)lo,
-		                full, full) :
-		            __sm_append_rle_raw(resultp, (__sm_idx_t)lo, full,
-		                full)))
+		            __sm_append_rle_chunk(resultp, lo, full, full) :
+		            __sm_append_rle_raw(resultp, lo, full, full)))
 			return (false);
 		coalesce = false; /* the last chunk is now this run's RLE */
 		lo += full;
@@ -7670,7 +7667,7 @@ typedef struct __sm_emitter {
 	 * rounded up to whole output chunks, so a later sparse emit can
 	 * target a start that already lies inside it. */
 	__sm_idx_t rle_start;
-	size_t rle_end;
+	uint64_t rle_end;
 	size_t rle_len;
 	bool have_rle;
 } __sm_emitter_t;
@@ -7719,8 +7716,8 @@ __sm_emit_words(__sm_emitter_t *e, __sm_idx_t start,
 	 * so it never advertises indices it does not own.  Assert it rather
 	 * than trying to repair it here -- an overlap means an upstream
 	 * caller computed the wrong output start. */
-	__sm_assert(!(e->have_rle && (size_t)start >= (size_t)e->rle_start &&
-	    (size_t)start < e->rle_end));
+	__sm_assert(!(e->have_rle && start >= e->rle_start &&
+	    start < e->rle_end));
 
 	if (!__sm_emit_flush(e)) {
 		return (false);
@@ -7750,8 +7747,8 @@ __sm_emit_words(__sm_emitter_t *e, __sm_idx_t start,
  * miscomputes how many bytes to remove and walks off the buffer.
  */
 static bool
-__sm_emit_rle(__sm_emitter_t *e, __sm_idx_t start, size_t capacity,
-    size_t length)
+__sm_emit_rle(__sm_emitter_t *e, __sm_idx_t start, uint64_t capacity,
+    uint64_t length)
 {
 	/*
 	 * Never advertise capacity the run does not fill.  Callers round a
@@ -7778,9 +7775,9 @@ __sm_emit_rle(__sm_emitter_t *e, __sm_idx_t start, size_t capacity,
 		 * several RLE chunks, as in __sm_append_run.  Through 5.8.5 it
 		 * was written whole and the field kept only its low 31 bits. */
 		const size_t max_body = SM_CHUNK_RLE_MAX_BODY;
-		size_t full = (length / SM_CHUNK_MAX_CAPACITY) *
+		uint64_t full = (length / SM_CHUNK_MAX_CAPACITY) *
 		    SM_CHUNK_MAX_CAPACITY;
-		const size_t rem = length - full;
+		const size_t rem = (size_t)(length - full);
 		__sm_bitvec_t w[32];
 		int c[32];
 		int i;
@@ -7789,13 +7786,14 @@ __sm_emit_rle(__sm_emitter_t *e, __sm_idx_t start, size_t capacity,
 			return (false);
 		}
 		while (full > 0) {
-			const size_t piece = full < max_body ? full : max_body;
+			const size_t piece =
+			    full < max_body ? (size_t)full : max_body;
 			if (!__sm_append_rle_chunk(e->resultp, start, piece,
 			        piece)) {
 				return (false);
 			}
 			e->rle_start = start;
-			e->rle_end = (size_t)__sm_end(start, piece);
+			e->rle_end = __sm_end(start, piece);
 			e->rle_len = piece;
 			e->have_rle = true;
 			start += piece;
@@ -7896,7 +7894,7 @@ __sm_emit_run(__sm_emitter_t *e, uint64_t lo, uint64_t hi)
 	 * output chunks as RLE and forwards its own sub-chunk tail to the
 	 * words path.  capacity == length keeps the RLE chunk-aligned. */
 	{
-		const size_t len = (size_t)(hi - body_lo);
+		const uint64_t len = hi - body_lo;
 		return (__sm_emit_rle(e, (__sm_idx_t)body_lo, len, len));
 	}
 }
@@ -11323,22 +11321,22 @@ sm_intersection(const sm_t *a, const sm_t *b)
 		__sm_chunk_t a_chunk;
 		bool a_rle;
 		size_t a_size;
-		size_t a_end;
+		uint64_t a_end;
 		const __sm_idx_t b_start = __sm_load_idx((const uint8_t *)bp);
 		__sm_chunk_t b_chunk;
 		bool b_rle;
 		size_t b_size;
-		size_t b_end;
+		uint64_t b_end;
 		__sm_chunk_init(&a_chunk, ap + SM_SIZEOF_OVERHEAD);
 		a_rle = SM_IS_CHUNK_RLE(&a_chunk);
 		a_size = __sm_chunk_get_size(&a_chunk);
-		a_end = (size_t)__sm_chunk_window_end(&a_chunk, a_start);
+		a_end = __sm_chunk_window_end(&a_chunk, a_start);
 
 		/* Read chunk b metadata */
 		__sm_chunk_init(&b_chunk, bp + SM_SIZEOF_OVERHEAD);
 		b_rle = SM_IS_CHUNK_RLE(&b_chunk);
 		b_size = __sm_chunk_get_size(&b_chunk);
-		b_end = (size_t)__sm_chunk_window_end(&b_chunk, b_start);
+		b_end = __sm_chunk_window_end(&b_chunk, b_start);
 
 		/* Prefetch next chunks */
 		if (ai + 1 < a_count) {
@@ -11398,11 +11396,11 @@ sm_intersection(const sm_t *a, const sm_t *b)
 			const size_t b_len =
 			    __sm_chunk_rle_get_length(&b_chunk);
 			/* a has set bits [a_start, a_start+a_len), b has [b_start, b_start+b_len) */
-			const size_t overlap_start =
+			const uint64_t overlap_start =
 			    a_start > b_start ? a_start : b_start;
-			const size_t a_set_end = (size_t)__sm_end(a_start, a_len);
-			const size_t b_set_end = (size_t)__sm_end(b_start, b_len);
-			const size_t overlap_end =
+			const uint64_t a_set_end = __sm_end(a_start, a_len);
+			const uint64_t b_set_end = __sm_end(b_start, b_len);
+			const uint64_t overlap_end =
 			    a_set_end < b_set_end ? a_set_end : b_set_end;
 			/* Whole chunks as RLE, a sub-chunk tail as words: a
 			 * tight capacity let a later sm_add land inside it. */
@@ -11497,7 +11495,7 @@ sm_intersection(const sm_t *a, const sm_t *b)
  */
 static bool
 __sm_emit_chunk_bits(sm_t **resultp, const __sm_chunk_t *chunk, bool is_rle,
-    __sm_idx_t chunk_start, size_t from, size_t to)
+    __sm_idx_t chunk_start, uint64_t from, uint64_t to)
 {
 	__sm_bitvec_t words[SM_FLAGS_PER_INDEX];
 	int cap_flags[SM_FLAGS_PER_INDEX];
@@ -11514,10 +11512,10 @@ __sm_emit_chunk_bits(sm_t **resultp, const __sm_chunk_t *chunk, bool is_rle,
 
 	if (is_rle) {
 		const size_t len = __sm_chunk_rle_get_length(chunk);
-		const size_t set_start = (size_t)chunk_start;
-		const size_t set_end = (size_t)__sm_end(set_start, len);
-		const size_t emit_start = from > set_start ? from : set_start;
-		const size_t emit_end = to < set_end ? to : set_end;
+		const uint64_t set_start = chunk_start;
+		const uint64_t set_end = __sm_end(set_start, len);
+		const uint64_t emit_start = from > set_start ? from : set_start;
+		const uint64_t emit_end = to < set_end ? to : set_end;
 		if (emit_start < emit_end) {
 			/*
 			 * The clipped run [emit_start, emit_end) must be laid
@@ -11540,8 +11538,7 @@ __sm_emit_chunk_bits(sm_t **resultp, const __sm_chunk_t *chunk, bool is_rle,
 			__sm_emitter_t em;
 			memset(&em, 0, sizeof(em));
 			em.resultp = resultp;
-			if (!__sm_emit_run(&em, (uint64_t)emit_start,
-			        (uint64_t)emit_end)) {
+			if (!__sm_emit_run(&em, emit_start, emit_end)) {
 				return (false);
 			}
 			return (__sm_emit_flush(&em));
@@ -11553,8 +11550,8 @@ __sm_emit_chunk_bits(sm_t **resultp, const __sm_chunk_t *chunk, bool is_rle,
 	__sm_expand_sparse_chunk(chunk, words, cap_flags);
 
 	/* Mask out bits outside [from, to) range relative to chunk_start */
-	rel_from = from - (size_t)chunk_start;
-	rel_to = to - (size_t)chunk_start;
+	rel_from = (size_t)(from - chunk_start);
+	rel_to = (size_t)(to - chunk_start);
 	start_word = (int)(rel_from / SM_BITS_PER_VECTOR);
 	end_word =
 	    (int)((rel_to + SM_BITS_PER_VECTOR - 1) / SM_BITS_PER_VECTOR);
@@ -11662,16 +11659,16 @@ sm_difference(const sm_t *a, const sm_t *b)
 		/* Read chunk a metadata */
 		const __sm_idx_t a_start = __sm_load_idx((const uint8_t *)ap);
 		__sm_chunk_t a_chunk;
-		size_t a_cursor;
+		uint64_t a_cursor;
 		uint8_t *bp_save;
 		size_t bi_save;
 		bool a_rle;
 		size_t a_size;
-		size_t a_end;
+		uint64_t a_end;
 		__sm_chunk_init(&a_chunk, ap + SM_SIZEOF_OVERHEAD);
 		a_rle = SM_IS_CHUNK_RLE(&a_chunk);
 		a_size = __sm_chunk_get_size(&a_chunk);
-		a_end = (size_t)__sm_chunk_window_end(&a_chunk, a_start);
+		a_end = __sm_chunk_window_end(&a_chunk, a_start);
 
 		/* Prefetch next a chunk */
 		if (ai + 1 < a_count) {
@@ -11690,7 +11687,7 @@ sm_difference(const sm_t *a, const sm_t *b)
 		}
 
 		/* Cursor: tracks how far into this a chunk we've processed */
-		a_cursor = (size_t)a_start;
+		a_cursor = a_start;
 
 		/* Save b state so we can iterate b within this a chunk */
 		bp_save = bp;
@@ -11702,18 +11699,18 @@ sm_difference(const sm_t *a, const sm_t *b)
 			    __sm_load_idx((const uint8_t *)bp);
 			__sm_chunk_t b_chunk;
 			bool b_rle;
-			size_t ov_start;
-			size_t ov_end;
+			uint64_t ov_start;
+			uint64_t ov_end;
 			size_t b_size;
-			size_t b_end;
+			uint64_t b_end;
 			__sm_chunk_init(&b_chunk, bp + SM_SIZEOF_OVERHEAD);
 			b_rle = SM_IS_CHUNK_RLE(&b_chunk);
 			b_size = __sm_chunk_get_size(&b_chunk);
 			b_end =
-			    (size_t)__sm_chunk_window_end(&b_chunk, b_start);
+			    __sm_chunk_window_end(&b_chunk, b_start);
 
 			/* b is past a: no more overlaps for this a chunk */
-			if (a_end <= (size_t)b_start)
+			if (a_end <= b_start)
 				break;
 
 			/* b is entirely before cursor: skip b */
@@ -11724,8 +11721,8 @@ sm_difference(const sm_t *a, const sm_t *b)
 			}
 
 			/* Overlap region */
-			ov_start = (size_t)b_start > a_cursor ?
-			    (size_t)b_start :
+			ov_start = b_start > a_cursor ?
+			    b_start :
 			    a_cursor;
 			ov_end = a_end < b_end ? a_end : b_end;
 
@@ -11757,15 +11754,15 @@ sm_difference(const sm_t *a, const sm_t *b)
 				 * directly: within the overlap, a's set bits
 				 * survive exactly where b's run does not reach.
 				 */
-				const size_t b_set_end = (size_t)__sm_end(b_start,
+				const uint64_t b_set_end = __sm_end(b_start,
 				    __sm_chunk_rle_get_length(&b_chunk));
 
 				/* a's bits before b's run starts. */
-				if (ov_start < (size_t)b_start) {
-					const size_t upto =
-					    ov_end < (size_t)b_start ?
+				if (ov_start < b_start) {
+					const uint64_t upto =
+					    ov_end < b_start ?
 					    ov_end :
-					    (size_t)b_start;
+					    b_start;
 					if (!__sm_emit_chunk_bits(&result,
 					        &a_chunk, a_rle, a_start,
 					        ov_start, upto)) {
@@ -11776,7 +11773,7 @@ sm_difference(const sm_t *a, const sm_t *b)
 
 				/* a's bits after b's run ends. */
 				if (b_set_end < ov_end) {
-					const size_t from =
+					const uint64_t from =
 					    b_set_end > ov_start ? b_set_end :
 					                           ov_start;
 					if (!__sm_emit_chunk_bits(&result,
@@ -11970,8 +11967,8 @@ sm_union(const sm_t *a, const sm_t *b)
      A value of 0 means "fresh chunk" (reset after advancing).  When a
      chunk is partially consumed, the cursor holds the absolute bit
      position up to which bits have been emitted. */
-	size_t a_cursor = 0;
-	size_t b_cursor = 0;
+	uint64_t a_cursor = 0;
+	uint64_t b_cursor = 0;
 	__sm_check_invariants(a);
 	__sm_check_invariants(b);
 	if (a == NULL && b == NULL) {
@@ -12025,29 +12022,29 @@ sm_union(const sm_t *a, const sm_t *b)
 		__sm_chunk_t a_chunk;
 		bool a_rle;
 		size_t a_size;
-		size_t a_end;
+		uint64_t a_end;
 		const __sm_idx_t b_start = __sm_load_idx((const uint8_t *)bp);
 		__sm_chunk_t b_chunk;
 		bool b_rle;
 		size_t b_size;
-		size_t b_end;
+		uint64_t b_end;
 		__sm_chunk_init(&a_chunk, ap + SM_SIZEOF_OVERHEAD);
 		a_rle = SM_IS_CHUNK_RLE(&a_chunk);
 		a_size = __sm_chunk_get_size(&a_chunk);
-		a_end = (size_t)__sm_chunk_window_end(&a_chunk, a_start);
+		a_end = __sm_chunk_window_end(&a_chunk, a_start);
 
 		/* Ensure cursor is at least at chunk start. */
-		if (a_cursor < (size_t)a_start)
-			a_cursor = (size_t)a_start;
+		if (a_cursor < a_start)
+			a_cursor = a_start;
 
 		/* ---- Read chunk b metadata ---- */
 		__sm_chunk_init(&b_chunk, bp + SM_SIZEOF_OVERHEAD);
 		b_rle = SM_IS_CHUNK_RLE(&b_chunk);
 		b_size = __sm_chunk_get_size(&b_chunk);
-		b_end = (size_t)__sm_chunk_window_end(&b_chunk, b_start);
+		b_end = __sm_chunk_window_end(&b_chunk, b_start);
 
-		if (b_cursor < (size_t)b_start)
-			b_cursor = (size_t)b_start;
+		if (b_cursor < b_start)
+			b_cursor = b_start;
 
 		/* Prefetch next chunks for the merge loop. */
 		if (ai + 1 < a_count)
@@ -12057,7 +12054,7 @@ sm_union(const sm_t *a, const sm_t *b)
 
 		/* ---- No overlap: a's remaining range ends before b's ---- */
 		if (a_end <= b_cursor) {
-			if (a_cursor == (size_t)a_start) {
+			if (a_cursor == a_start) {
 				if (!__sm_copy_chunk_to_result(&result, ap))
 					goto fail;
 			} else {
@@ -12073,7 +12070,7 @@ sm_union(const sm_t *a, const sm_t *b)
 
 		/* ---- No overlap: b's remaining range ends before a's ---- */
 		if (b_end <= a_cursor) {
-			if (b_cursor == (size_t)b_start) {
+			if (b_cursor == b_start) {
 				if (!__sm_copy_chunk_to_result(&result, bp))
 					goto fail;
 			} else {
@@ -12089,9 +12086,9 @@ sm_union(const sm_t *a, const sm_t *b)
 
 		/* ---- Chunks overlap.  Compute overlap bounds. ---- */
 		{
-		const size_t ov_start =
+		const uint64_t ov_start =
 		    a_cursor > b_cursor ? a_cursor : b_cursor;
-		const size_t ov_end = a_end < b_end ? a_end : b_end;
+		const uint64_t ov_end = a_end < b_end ? a_end : b_end;
 
 		/* ---- Fast path: both sparse, aligned ---- */
 		/* When aligned, handle the full chunk with per-cursor masking.
@@ -12110,8 +12107,8 @@ sm_union(const sm_t *a, const sm_t *b)
 			__sm_expand_sparse_chunk(&b_chunk, bw, bc);
 
 			/* Mask a's words before a_cursor */
-			if (a_cursor > (size_t)a_start) {
-				const size_t rel = a_cursor - (size_t)a_start;
+			if (a_cursor > a_start) {
+				const size_t rel = (size_t)(a_cursor - a_start);
 				const int sw = (int)(rel / SM_BITS_PER_VECTOR);
 				const size_t sb = rel % SM_BITS_PER_VECTOR;
 				for (i = 0;
@@ -12126,8 +12123,8 @@ sm_union(const sm_t *a, const sm_t *b)
 			}
 
 			/* Mask b's words before b_cursor */
-			if (b_cursor > (size_t)b_start) {
-				const size_t rel = b_cursor - (size_t)b_start;
+			if (b_cursor > b_start) {
+				const size_t rel = (size_t)(b_cursor - b_start);
 				const int sw = (int)(rel / SM_BITS_PER_VECTOR);
 				const size_t sb = rel % SM_BITS_PER_VECTOR;
 				for (i = 0;
@@ -12184,31 +12181,31 @@ sm_union(const sm_t *a, const sm_t *b)
 				    __sm_chunk_rle_get_length(&b_chunk);
 
 				/* Clamp each run to the overlap window. */
-				const size_t a_set_end =
-				    (size_t)__sm_end(a_start, a_len);
-				const size_t b_set_end =
-				    (size_t)__sm_end(b_start, b_len);
-				const size_t as = ov_start > (size_t)a_start ?
+				const uint64_t a_set_end =
+				    __sm_end(a_start, a_len);
+				const uint64_t b_set_end =
+				    __sm_end(b_start, b_len);
+				const uint64_t as = ov_start > a_start ?
 				    ov_start :
-				    (size_t)a_start;
-				const size_t ae =
+				    a_start;
+				const uint64_t ae =
 				    ov_end < a_set_end ? ov_end : a_set_end;
-				const size_t bs = ov_start > (size_t)b_start ?
+				const uint64_t bs = ov_start > b_start ?
 				    ov_start :
-				    (size_t)b_start;
-				const size_t be =
+				    b_start;
+				const uint64_t be =
 				    ov_end < b_set_end ? ov_end : b_set_end;
 
 				const bool a_has = as < ae;
 				const bool b_has = bs < be;
 
 				if (a_has && b_has) {
-					const size_t min_s = as < bs ? as : bs;
-					const size_t max_e = ae > be ? ae : be;
+					const uint64_t min_s = as < bs ? as : bs;
+					const uint64_t max_e = ae > be ? ae : be;
 					/* Check if runs overlap or are adjacent. */
-					const size_t earlier_e =
+					const uint64_t earlier_e =
 					    as <= bs ? ae : be;
-					const size_t later_s =
+					const uint64_t later_s =
 					    as <= bs ? bs : as;
 
 					/* min_s / r1_s / r2_s derive from the
@@ -12341,12 +12338,12 @@ sm_union(const sm_t *a, const sm_t *b)
 		size_t sz;
 		__sm_chunk_init(&c, ap + SM_SIZEOF_OVERHEAD);
 		sz = __sm_chunk_get_size(&c);
-		if (a_cursor > 0 && a_cursor > (size_t)start) {
+		if (a_cursor > 0 && a_cursor > start) {
 			/* Partially consumed: emit only remaining bits. */
 			const bool rle = SM_IS_CHUNK_RLE(&c);
 			const size_t cap_bits = __sm_chunk_get_capacity(&c);
 			if (!__sm_emit_chunk_bits(&result, &c, rle, start,
-			        a_cursor, (size_t)__sm_end(start, cap_bits)))
+			        a_cursor, __sm_end(start, cap_bits)))
 				goto fail;
 		} else {
 			if (!__sm_copy_chunk_to_result(&result, ap))
@@ -12362,11 +12359,11 @@ sm_union(const sm_t *a, const sm_t *b)
 		size_t sz;
 		__sm_chunk_init(&c, bp + SM_SIZEOF_OVERHEAD);
 		sz = __sm_chunk_get_size(&c);
-		if (b_cursor > 0 && b_cursor > (size_t)start) {
+		if (b_cursor > 0 && b_cursor > start) {
 			const bool rle = SM_IS_CHUNK_RLE(&c);
 			const size_t cap_bits = __sm_chunk_get_capacity(&c);
 			if (!__sm_emit_chunk_bits(&result, &c, rle, start,
-			        b_cursor, (size_t)__sm_end(start, cap_bits)))
+			        b_cursor, __sm_end(start, cap_bits)))
 				goto fail;
 		} else {
 			if (!__sm_copy_chunk_to_result(&result, bp))
