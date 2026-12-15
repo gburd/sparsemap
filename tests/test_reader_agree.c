@@ -1123,10 +1123,16 @@ check_pairs(sm_t *m, const ref_t *r)
 		EXPECT("is_subset rev", 0, sm_is_subset(q, m), in == qc);
 		EXPECT("nonempty_difference", 0, sm_nonempty_difference(m, q),
 		    in < card);
-		EXPECT("jaccard_index", 0,
-		    sm_jaccard_index(m, q) ==
-		        (uni == 0 ? 0.0 : (double)in / (double)uni),
-		    1);
+		{
+			/* volatile rounds the reference to a double: on x87
+			 * the quotient is otherwise compared at 80 bits
+			 * against the library's 64-bit result. */
+			volatile double jw =
+			    uni == 0 ? 0.0 : (double)in / (double)uni;
+
+			EXPECT("jaccard_index", 0, sm_jaccard_index(m, q) == jw,
+			    1);
+		}
 		sm_free(q);
 	}
 }
