@@ -20,10 +20,12 @@
  */
 #include <sm.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/types.h>
 
 static int failures;
 
@@ -36,12 +38,38 @@ static int failures;
 		}                                                             \
 	} while (0)
 
+/*
+ * The offsets below are written for a 64-bit ssize_t.  Where ssize_t is
+ * narrower (ILP32), one that does not fit stands in for the same shape
+ * at that width: SSIZE_MAX for the 2^63 - 1 extreme, 2^30 and 2^30 + 1
+ * for 2^40 and 2^62, keeping the sign.  On LP64 every offset fits and
+ * is used as written.
+ */
+static int64_t
+fit_ssize(int64_t off)
+{
+	const uint64_t mag = off < 0 ? (uint64_t)(-(off + 1)) + 1 :
+	                               (uint64_t)off;
+	int64_t m;
+
+	if (mag <= (uint64_t)SSIZE_MAX)
+		return (off);
+	if (mag == UINT64_C(0x7FFFFFFFFFFFFFFF))
+		m = (int64_t)SSIZE_MAX;
+	else if (mag >= UINT64_C(1) << 62)
+		m = (INT64_C(1) << 30) + 1;
+	else
+		m = INT64_C(1) << 30;
+	return (off < 0 ? -m : m);
+}
+
 /* sm_offset(map{bits}, off) must match the oracle: bit b -> b+off, kept
  * iff it stays in [0, 2^64); a positive offset that would push the max
  * bit past 2^64-1 makes the whole op ERANGE (NULL). */
 static void
 oracle(const uint64_t *bits, size_t n, int64_t off)
 {
+	off = fit_ssize(off);
 	sm_t *m = sm_create(64);
 	for (size_t i = 0; i < n; i++)
 		CHECK(sm_add_grow(&m, bits[i]) == bits[i]);
