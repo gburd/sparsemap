@@ -233,12 +233,12 @@ has_span(sm_t *map, int *array, int l, int n)
 bool
 is_span(int *array, int n, int x, int l)
 {
-  if (n == 0 || l < 0) {
+  if (n <= 0 || l < 0) {
     return false;
   }
 
   int a[n];
-  memcpy(a, array, sizeof(int) * n);
+  memcpy(a, array, sizeof(int) * (size_t)n);
   qsort(a, n, sizeof(int), compare_ints);
 
   // Iterate through the array to find a span starting at x of length l
@@ -256,15 +256,15 @@ is_span(int *array, int n, int x, int l)
 void
 print_spans(int *array, int n)
 {
-  int a[n];
   size_t start = 0, end = 0;
 
-  if (n == 0) {
+  if (n <= 0) {
     fprintf(stderr, "Array is empty\n");
     return;
   }
 
-  memcpy(a, array, sizeof(int) * n);
+  int a[n];
+  memcpy(a, array, sizeof(int) * (size_t)n);
   qsort(a, n, sizeof(int), compare_ints);
 
   for (int i = 1; i < n; i++) {
