@@ -22,9 +22,11 @@ fi
 ninja -C "$BUILDDIR"
 
 # meson test --wrap=valgrind runs every test under valgrind with an
-# error exit on any leak / invalid access.  Long timeouts because
+# error exit on any lost block or invalid access.  "Still reachable" is
+# not an error: munit runs each test in a forked child that exit()s with
+# the runner's own strings still allocated.  Long timeouts because
 # valgrind is ~30x slower than native.
 exec meson test -C "$BUILDDIR" \
     --print-errorlogs \
-    --wrap='valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=all --track-origins=yes' \
+    --wrap='valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes' \
     --timeout-multiplier=30
