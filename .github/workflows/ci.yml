@@ -125,6 +125,9 @@ jobs:
           strip = '${{ matrix.triplet }}-strip'
           exe_wrapper = ['${{ matrix.qemu }}', '-L', '/usr/${{ matrix.triplet }}']
 
+          [properties]
+          emulated = true
+
           [host_machine]
           system = 'linux'
           cpu_family = '${{ matrix.arch }}'
