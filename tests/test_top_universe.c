@@ -116,6 +116,17 @@ by_add(const uint64_t *v, size_t n)
 	return (m);
 }
 
+/* A copy of m with room to grow in place: results and copies are sized
+ * exactly, and sm_split and sm_remove may need a few more bytes. */
+static sm_t *
+roomy_copy(const sm_t *m)
+{
+	sm_t *c = sm_copy(m);
+
+	return (c == NULL ? NULL
+	                  : sm_set_data_size(c, NULL, sm_get_capacity(c) + 256));
+}
+
 /* A map holding [lo, hi) as one sm_add_range. */
 static sm_t *
 by_range(uint64_t lo, uint64_t hi)
@@ -423,7 +434,7 @@ regressions_runs(void)
 	sm_free(r);
 	sm_free(Q);
 	/* sm_remove inside the run and at its top member. */
-	r = sm_copy(R);
+	r = roomy_copy(R);
 	sm_remove(r, T(10));
 	for (k = 0; k < n && v[k] != T(10); k++)
 		;
@@ -431,12 +442,12 @@ regressions_runs(void)
 	memcpy(w + k, v + k + 1, (n - k - 1) * sizeof(*v));
 	CHECK(same(r, w, n - 1, "remove R") == 0, "case 10 remove");
 	sm_free(r);
-	r = sm_copy(R);
+	r = roomy_copy(R);
 	sm_remove(r, T(1));
 	CHECK(same(r, v, n - 1, "remove R top") == 0, "case 10 remove top");
 	sm_free(r);
 	/* sm_split inside the top chunk. */
-	r = sm_copy(R);
+	r = roomy_copy(R);
 	o = sm_create(1024);
 	sm_split(r, T(100), o);
 	for (k = 0; k < n && v[k] < T(100); k++)
@@ -1027,7 +1038,7 @@ mutations(const sm_t *m, const uint64_t *v, size_t n)
 
 	/* sm_remove of a member and of a neighbour that is absent. */
 	at = v[rnd() % n];
-	c = sm_copy(m);
+	c = roomy_copy(m);
 	sm_remove(c, at);
 	for (k = nw = 0; k < n; k++)
 		if (v[k] != at)
@@ -1036,7 +1047,7 @@ mutations(const sm_t *m, const uint64_t *v, size_t n)
 	    (unsigned long long)(0 - at));
 	sm_free(c);
 	/* sm_split at a member: map keeps < at, other gets >= at. */
-	c = sm_copy(m);
+	c = roomy_copy(m);
 	o = sm_create(1024);
 	sm_split(c, at, o);
 	nw = o_below(v, n, at);
