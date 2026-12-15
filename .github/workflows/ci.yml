@@ -83,7 +83,9 @@ jobs:
 
   # Cross-architecture builds under qemu user-mode emulation.  On
   # Ubuntu 26.04 the qemu-user package ships the static emulators
-  # as qemu-<arch>, and the separate -static package is gone.
+  # as qemu-<arch>, and the separate -static package is gone.  -L
+  # points qemu at the cross toolchain's sysroot for the target's
+  # dynamic loader and libc.
   cross-arch:
     runs-on: ubuntu-latest
     strategy:
@@ -121,7 +123,7 @@ jobs:
           c = '${{ matrix.triplet }}-gcc'
           ar = '${{ matrix.triplet }}-ar'
           strip = '${{ matrix.triplet }}-strip'
-          exe_wrapper = '${{ matrix.qemu }}'
+          exe_wrapper = ['${{ matrix.qemu }}', '-L', '/usr/${{ matrix.triplet }}']
 
           [host_machine]
           system = 'linux'
