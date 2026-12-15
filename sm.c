@@ -10403,12 +10403,19 @@ sm_t *
 sm_create_from_range(uint64_t lo, uint64_t hi)
 {
 	/* Estimate buffer size: each chunk is at most ~24 bytes; range
-	 * spans (hi-lo)/2048 chunks plus partial-edge chunks.  An estimate
-	 * past SIZE_MAX (ILP32) saturates, and sm_create() then fails. */
-	const uint64_t chunks = (hi - lo) / 2048 + 2;
-	size_t bytes = __sm_size_sat(chunks > (UINT64_MAX - 32) / 24 ?
-	    UINT64_MAX : 32 + chunks * 24);
-	sm_t *m = sm_create(bytes < 1024 ? 1024 : bytes);
+	 * spans (hi-lo)/2048 chunks plus partial-edge chunks.  The retry
+	 * below asks for four times the estimate, so an estimate past
+	 * SIZE_MAX / 4 fails as an allocation that large would.  That only
+	 * happens on ILP32: on LP64 the estimate stays below 2^58. */
+	const uint64_t want = 32 + ((hi - lo) / 2048 + 2) * 24;
+	size_t bytes;
+	sm_t *m;
+	if (want > SIZE_MAX / 4) {
+		errno = ENOMEM;
+		return (NULL);
+	}
+	bytes = (size_t)want;
+	m = sm_create(bytes < 1024 ? 1024 : bytes);
 	if (m == NULL)
 		return (NULL);
 	if (!sm_add_range(m, lo, hi)) {
