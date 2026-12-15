@@ -3327,9 +3327,13 @@ __sm_promote(sm_t *map)
 	uint64_t words[SM_SMALL_MAX_WORDS];
 	size_t i;
 	__sm_assert(__sm_is_small(map));
-	/* Snapshot the bits; the buffer is reused for the chunk form. */
-	n = __sm_small_nwords(map);
-	__sm_assert(n <= SM_SMALL_MAX_WORDS);
+	/* Snapshot the bits; the buffer is reused for the chunk form.  A
+	 * valid small map has at most SM_SMALL_MAX_WORDS words; the clamp
+	 * holds the copy inside `words` even for one that is not. */
+	n = __sm_small_nwords(map) < SM_SMALL_MAX_WORDS
+	    ? __sm_small_nwords(map)
+	    : SM_SMALL_MAX_WORDS;
+	__sm_assert(__sm_small_nwords(map) <= SM_SMALL_MAX_WORDS);
 	memcpy(words, __sm_small_words(map), n * sizeof(uint64_t));
 
 	/* Reset to an empty chunk-mode map and re-add every set bit in
