@@ -65,11 +65,6 @@ three-member map takes 64 heap bytes (5.10.0: 1072).
 - **A remove left a small map in the larger form.**  Emptying an
   interior word can make the chunk form smaller; `sm_remove` now takes
   it ({16, 131, 320} is 48 bytes, not 56).
-- `sm_add` into an exact-fit map whose chunk has NONE slots (the shape
-  `sm_offset` leaves) widened the chunk before checking for the payload
-  word it then needed, so a failed add could leave the map changed.  It
-  was not reachable through 5.10.0, whose up-front space check refused
-  the add first.
 
 ### Toolchain
 
