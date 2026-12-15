@@ -2267,23 +2267,22 @@ test_scale_lots_o_spans_setup(const MunitParameter params[], void *user_data)
 {
   (void)params;
   (void)user_data;
-  sm_t *map = sparsemap(10 * 1024);
-  assert_ptr_not_null(map);
-  return (void *)map;
+  return (NULL);
 }
+/* The test grows the map with sm_set_data_size(), which may move it, so
+ * the test frees the map itself. */
 static void
 test_scale_lots_o_spans_tear_down(void *fixture)
 {
-  sm_t *map = (sm_t *)fixture;
-  assert_ptr_not_null(map);
-  munit_free(map);
+  (void)fixture;
 }
 static MunitResult
 test_scale_lots_o_spans(const MunitParameter params[], void *data)
 {
   size_t amt = 897915; // 268435456
-  sm_t *map = (sm_t *)data;
+  sm_t *map = sparsemap(10 * 1024);
   (void)params;
+  (void)data;
 
   assert_ptr_not_null(map);
 
@@ -2300,6 +2299,7 @@ test_scale_lots_o_spans(const MunitParameter params[], void *data)
     // printf("%d\t%d\n", l, i);
   }
 
+  munit_free(map);
   return MUNIT_OK;
 }
 
@@ -2432,23 +2432,22 @@ test_scale_spans_come_spans_go_setup(const MunitParameter params[], void *user_d
 {
   (void)params;
   (void)user_data;
-  sm_t *map = sparsemap(1024);
-  assert_ptr_not_null(map);
-  return (void *)map;
+  return (NULL);
 }
+/* The test grows the map with sm_set_data_size(), which may move it, so
+ * the test frees the map itself. */
 static void
 test_scale_spans_come_spans_go_tear_down(void *fixture)
 {
-  sm_t *map = (sm_t *)fixture;
-  assert_ptr_not_null(map);
-  munit_free(map);
+  (void)fixture;
 }
 static MunitResult
 test_scale_spans_come_spans_go(const MunitParameter params[], void *data)
 {
   size_t amt = 8192; // 268435456; // ~5e7 iterations due to 2e9 / avg(l)
-  sm_t *map = (sm_t *)data;
+  sm_t *map = sparsemap(1024);
   (void)params;
+  (void)data;
 
   assert_ptr_not_null(map);
 
@@ -2485,6 +2484,7 @@ test_scale_spans_come_spans_go(const MunitParameter params[], void *data)
     i += l;
   }
 
+  munit_free(map);
   return MUNIT_OK;
 }
 
