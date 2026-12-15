@@ -296,11 +296,12 @@ jobs:
           check .hegel/include/hegel.h "$hdr_sri"
           check .hegel/lib/libhegel.so "$lib_sri"
 
+      # CFLAGS and LDFLAGS at setup time are recorded in the build files,
+      # so the Build step (a new shell) still finds hegel.h and libhegel.
       - name: Setup meson with hegel enabled
         run: |
-          export CPATH="$PWD/.hegel/include:${CPATH:-}"
-          export LIBRARY_PATH="$PWD/.hegel/lib:${LIBRARY_PATH:-}"
-          meson setup builddir-hegel -Dhegel=enabled
+          CFLAGS="-I$PWD/.hegel/include" LDFLAGS="-L$PWD/.hegel/lib" \
+            meson setup builddir-hegel -Dhegel=enabled
 
       - name: Build
         run: ninja -C builddir-hegel
