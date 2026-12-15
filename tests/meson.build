@@ -44,9 +44,11 @@ test_main = executable('test_main',
 # guards can skip themselves: gcov's per-arc counters distort the
 # small-vs-large ratio they measure, and a spurious failure also
 # truncates the coverage report (a failing test is killed before it
-# flushes .gcda).
+# flushes .gcda).  A cross build whose tests run under an emulator
+# (qemu) is slow the same way: its cross file sets the property
+# emulated = true, and the wall-clock ceilings lift there too.
 test_defines = ['-Wno-unused-parameter']
-if get_option('b_coverage')
+if get_option('b_coverage') or meson.get_external_property('emulated', false)
   test_defines += '-DSM_COVERAGE_BUILD=1'
 endif
 

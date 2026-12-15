@@ -34,6 +34,16 @@
 #include <string.h>
 #include <sys/types.h>
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 #define MAX_BODY UINT64_C(0x7FFFF800)
 
 static int failures;
@@ -190,7 +200,7 @@ one_case(uint64_t len, uint64_t cap, uint64_t start)
 	memset(wire, 0, 16);
 	memcpy(wire, &magic, 4);
 	wire[4] = 2;
-	wire[5] = 1;
+	wire[5] = host_wire_flags();
 	memcpy(wire + 16, body, sizeof(body));
 	d = sm_deserialize(wire, sizeof(wire));
 	check_members(c, "open_copy", len, cap, start);

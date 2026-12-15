@@ -437,6 +437,14 @@ pick_len(rd_t *r)
  * Checks against the oracle
  * ------------------------------------------------------------------- */
 
+/* What a size_t count returns for a 64-bit count: the count itself, or
+ * SIZE_MAX on ILP32 when it does not fit. */
+static uint64_t
+sat(uint64_t n)
+{
+	return (n > SIZE_MAX ? SIZE_MAX : n);
+}
+
 /* m holds exactly o's members (NULL is the empty map). */
 static void
 check_equal(const char *what, sm_t *m, const ivs_t *o)
@@ -449,12 +457,12 @@ check_equal(const char *what, sm_t *m, const ivs_t *o)
 		return;
 	}
 	CHECK(sm_validate(m), "%s: map fails sm_validate", what);
-	CHECK(sm_cardinality(m) == ivs_card(o),
+	CHECK(sm_cardinality(m) == sat(ivs_card(o)),
 	    "%s: cardinality %llu, oracle %llu", what, U(sm_cardinality(m)),
 	    U(ivs_card(o)));
 	for (i = 0; i < o->n; i++) {
 		const uint64_t lo = o->v[i].lo, hi = o->v[i].hi;
-		CHECK(sm_rank(m, lo, hi - 1, true) == hi - lo,
+		CHECK(sm_rank(m, lo, hi - 1, true) == sat(hi - lo),
 		    "%s: [%llu, %llu) holds %llu members, oracle all", what,
 		    U(lo), U(hi), U(sm_rank(m, lo, hi - 1, true)));
 	}
@@ -468,8 +476,8 @@ want_rank0(const ivs_t *o, uint64_t x, uint64_t y)
 
 	if (x > y)
 		return (0);
-	width = (y - x == TOP) ? SIZE_MAX : y - x + 1;
-	return (width - ivs_count(o, x, y));
+	width = (y - x == TOP) ? UINT64_MAX : y - x + 1;
+	return (sat(width - ivs_count(o, x, y)));
 }
 
 /* Point queries at p on m against o. */
@@ -485,7 +493,7 @@ check_point(sm_t *m, const ivs_t *o, uint64_t p, uint64_t q)
 	    "contains(%llu)", U(p));
 	CHECK(sm_contains(m, p, &cur) == ivs_contains(o, p),
 	    "cursor contains(%llu)", U(p));
-	CHECK(sm_rank(m, x, y, true) == ivs_count(o, x, y),
+	CHECK(sm_rank(m, x, y, true) == sat(ivs_count(o, x, y)),
 	    "rank1 [%llu, %llu] = %llu, oracle %llu", U(x), U(y),
 	    U(sm_rank(m, x, y, true)), U(ivs_count(o, x, y)));
 	CHECK(sm_rank(m, x, y, false) == want_rank0(o, x, y),
@@ -570,13 +578,15 @@ check_pair(const sm_t *a, const sm_t *b, const ivs_t *oa, const ivs_t *ob)
 	ivs_combine(oa, ob, OP_ANDNOT, &d);
 	ivs_combine(oa, ob, OP_XOR, &x);
 	ivs_combine(ob, oa, OP_ANDNOT, &e);
-	CHECK(sm_union_cardinality(a, b) == ivs_card(&u), "union_cardinality");
-	CHECK(sm_intersection_cardinality(a, b) == ivs_card(&n),
+	CHECK(sm_union_cardinality(a, b) == sat(ivs_card(&u)),
+	    "union_cardinality");
+	CHECK(sm_intersection_cardinality(a, b) == sat(ivs_card(&n)),
 	    "intersection_cardinality %llu, oracle %llu",
 	    U(sm_intersection_cardinality(a, b)), U(ivs_card(&n)));
-	CHECK(sm_difference_cardinality(a, b) == ivs_card(&d),
+	CHECK(sm_difference_cardinality(a, b) == sat(ivs_card(&d)),
 	    "difference_cardinality");
-	CHECK(sm_xor_cardinality(a, b) == ivs_card(&x), "xor_cardinality");
+	CHECK(sm_xor_cardinality(a, b) == sat(ivs_card(&x)),
+	    "xor_cardinality");
 	CHECK(sm_nonempty_difference(a, b) == (d.n > 0), "nonempty_difference");
 	CHECK(sm_overlap(a, b) == (n.n > 0), "overlap");
 	CHECK(sm_is_subset(a, b) == (d.n == 0), "is_subset");
@@ -1166,7 +1176,7 @@ do_batched(state_t *s, rd_t *r)
 	sm_select_many(s->m[0], ks, sel, 16);
 	for (i = 0; i < 16; i++) {
 		const uint64_t want = xs[i] == 0 ? 0 :
-		    ivs_count(&s->o[0], 0, xs[i] - 1);
+		    sat(ivs_count(&s->o[0], 0, xs[i] - 1));
 		CHECK(ranks[i] == want, "rank_many(%llu) = %llu, oracle %llu",
 		    U(xs[i]), U(ranks[i]), U(want));
 		CHECK(sel[i] == ivs_select1(&s->o[0], ks[i]),
@@ -1187,7 +1197,8 @@ do_locator(state_t *s, rd_t *r)
 		const uint64_t x = p < q ? p : q, y = p < q ? q : p;
 		CHECK(sm_locator_contains(loc, p) == ivs_contains(o, p),
 		    "loc contains(%llu)", U(p));
-		CHECK(sm_locator_rank(loc, x, y, true) == ivs_count(o, x, y),
+		CHECK(sm_locator_rank(loc, x, y, true) ==
+		        sat(ivs_count(o, x, y)),
 		    "loc rank1 [%llu, %llu]", U(x), U(y));
 		CHECK(sm_locator_rank(loc, x, y, false) == want_rank0(o, x, y),
 		    "loc rank0 [%llu, %llu]", U(x), U(y));

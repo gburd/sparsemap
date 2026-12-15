@@ -1045,6 +1045,13 @@ uint64_t sm_remove(sm_t *map, uint64_t idx);
 
 /* -------------------------------------------------------------------
  * Aggregate queries
+ *
+ * Counts that return size_t saturate.  A count of members or positions
+ * can reach 2^64 - 1, which does not fit a 32-bit size_t: on an ILP32
+ * host (size_t of 32 bits) sm_cardinality, sm_rank, sm_rank_many,
+ * sm_locator_rank, sm_frozen_cardinality, sm_frozen_rank and the
+ * sm_*_cardinality pair counts return SIZE_MAX for any count above
+ * SIZE_MAX.  On LP64 every count fits and none saturates.
  * ------------------------------------------------------------------- */
 
 /** @brief Count the total number of set bits (cardinality).
@@ -1054,7 +1061,8 @@ uint64_t sm_remove(sm_t *map, uint64_t idx);
  * map is O(1); the first call after a change counts each chunk.
  *
  * @param[in] map  The sparsemap to query.
- * @returns Number of bits that are set to 1.
+ * @returns Number of bits that are set to 1, saturated at SIZE_MAX
+ *          (see Aggregate queries).
  */
 size_t sm_cardinality(sm_t *map);
 
@@ -1091,7 +1099,9 @@ double sm_fill_factor(sm_t *map);
  * @param[in] x      0-based start of range (inclusive).
  * @param[in] y      0-based end of range (inclusive).
  * @param[in] value  true to count set bits, false to count unset bits.
- * @returns Number of bits matching \a value in the range.
+ * @returns Number of bits matching \a value in the range, saturated at
+ *          SIZE_MAX (see Aggregate queries).  The full range
+ *          [0, SM_IDX_MAX] counts as 2^64 - 1 positions wide.
  *
  * Example:
  * @code
@@ -1150,7 +1160,8 @@ uint64_t sm_select(sm_t *map, uint64_t n, bool value);
  *
  * @param[in]  map   The sparsemap to query (NULL -> all 0).
  * @param[in]  idxs  Query positions, MUST be sorted ascending.
- * @param[out] out   out[i] receives the rank of idxs[i].
+ * @param[out] out   out[i] receives the rank of idxs[i], saturated at
+ *                   SIZE_MAX as sm_rank saturates it.
  * @param[in]  n     Number of queries (0 is a no-op).
  *
  * The ascending-order requirement is a hard precondition (debug-asserted
@@ -1229,9 +1240,8 @@ bool sm_locator_contains(const sm_locator_t *loc, uint64_t idx);
 /** @brief O(log chunks) rank over inclusive [lo, hi]; equals sm_rank.
  *
  * Two directory lookups.  For value == false the answer is the range
- * width minus the set count, saturated at SIZE_MAX for the full 2^64
- * range exactly as sm_rank saturates it.  lo > hi gives 0; a NULL
- * locator gives 0.
+ * width minus the set count.  Either count saturates at SIZE_MAX exactly
+ * as sm_rank saturates it.  lo > hi gives 0; a NULL locator gives 0.
  */
 size_t sm_locator_rank(const sm_locator_t *loc, uint64_t lo, uint64_t hi,
     bool value);
@@ -1641,7 +1651,7 @@ void sm_frozen_free(sm_frozen_t *f);
 /** @brief Bytes of memory the frozen map occupies (0 for NULL). */
 size_t sm_frozen_size(const sm_frozen_t *f);
 
-/** @brief Number of members (0 for NULL). */
+/** @brief Number of members (0 for NULL), saturated at SIZE_MAX. */
 size_t sm_frozen_cardinality(const sm_frozen_t *f);
 
 /** @brief Membership test; equals sm_contains() on the source map. */
@@ -1649,7 +1659,8 @@ bool sm_frozen_contains(const sm_frozen_t *f, uint64_t idx);
 
 /** @brief Members in the inclusive range [\a x, \a y].
  *
- * Equals sm_rank(map, x, y, true) on the source map; 0 when x > y.
+ * Equals sm_rank(map, x, y, true) on the source map, saturation
+ * included; 0 when x > y.
  */
 size_t sm_frozen_rank(const sm_frozen_t *f, uint64_t x, uint64_t y);
 
@@ -1706,7 +1717,8 @@ sm_frozen_t *sm_frozen_deserialize(const uint8_t *in, size_t n);
  * Cardinality without allocation
  *
  * These compute |a OP b| without materializing the result.  Useful in
- * hot paths where the caller only wants the size, not the bits.
+ * hot paths where the caller only wants the size, not the bits.  Each
+ * saturates at SIZE_MAX, as sm_cardinality does.
  * ------------------------------------------------------------------- */
 
 /** @brief Compute the cardinality of (a union b) without allocating it. */
@@ -1792,7 +1804,9 @@ bool sm_add_many_grow(sm_t **map, const uint64_t *arr, size_t n);
  *
  * @param[in]     map    Source.
  * @param[out]    out    Caller-allocated buffer (or NULL to query size).
- * @param[in,out] n_out  In: capacity of `out`.  Out: number written.
+ * @param[in,out] n_out  In: capacity of `out`.  Out: number written, or
+ *                       with `out` NULL, sm_cardinality(map) (saturated
+ *                       at SIZE_MAX, see Aggregate queries).
  */
 void sm_to_array(const sm_t *map, uint64_t *out, size_t *n_out);
 
@@ -1871,7 +1885,7 @@ sm_t *sm_andnot(const sm_t *a, const sm_t *b);
 /** @brief XOR cardinality without allocation.
  *
  * Equivalent to `sm_cardinality(sm_xor(a,b))` but doesn't materialize
- * the result.
+ * the result.  Saturates at SIZE_MAX, as sm_cardinality does.
  */
 size_t sm_xor_cardinality(const sm_t *a, const sm_t *b);
 

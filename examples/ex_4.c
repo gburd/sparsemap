@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <assert.h>
+#include <inttypes.h>
 #include <common.h>
 #include <sm.h>
 #include <stdio.h>
@@ -49,7 +50,7 @@ main(void)
   // for (size_t len = 5; len <= 5; len++) {
   // for (size_t len = 8; len <= 8; len++) {
   for (size_t len = 372; len <= 372; len++) {
-    __diag("================> %lu\n", len);
+    __diag("================> %zu\n", len);
     sm_clear(map);
     // set all the bits on in a random order
     ensure_sequential_set(array, TEST_ARRAY_SIZE, (int)len);
@@ -62,8 +63,8 @@ main(void)
     has_span(map, array, TEST_ARRAY_SIZE, (int)len);
     uint64_t l = sm_span(map, 0, len, true);
     if (SM_FOUND(l)) {
-      __diag("Found span in map starting at %lu of length %lu\n", l, len);
-      __diag("is_span(%lu, %lu) == %s\n", l, len, is_span(array, TEST_ARRAY_SIZE, l, len) ? "yes" : "no");
+      __diag("Found span in map starting at %" PRIu64 " of length %zu\n", l, len);
+      __diag("is_span(%" PRIu64 ", %zu) == %s\n", l, len, is_span(array, TEST_ARRAY_SIZE, l, len) ? "yes" : "no");
       i = (int)l;
       do {
         bool set = sm_contains(map, i, NULL);
@@ -74,7 +75,7 @@ main(void)
         }
       } while (++i < (int)(l + len));
     } else {
-      __diag("UNABLE TO FIND SPAN in map of length %lu\n", len);
+      __diag("UNABLE TO FIND SPAN in map of length %zu\n", len);
     }
   }
   return 0;

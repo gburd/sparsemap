@@ -19,8 +19,8 @@
  * must round-trip: sm_deserialize accepts the writer's output, the
  * result is sm_equals to the map with the same hash and cardinality,
  * and serializing it again gives the same bytes.  When sm_deserialize
- * accepts a little-endian stream, sm_open of its body must accept it
- * too and hold the same members.
+ * accepts a stream in the host's byte order, sm_open of its body must
+ * accept it too and hold the same members.
  *
  * A violation prints what failed and aborts, so libFuzzer saves the
  * input.  Member-by-member checks look at the first WALK_LIMIT members
@@ -42,6 +42,16 @@
 #include <string.h>
 
 #include <sm.h>
+
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static int
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
 
 #define FUZZ_MAX_INPUT 65536
 #define WALK_LIMIT 256
@@ -119,7 +129,9 @@ check_members(sm_t *m, size_t card, uint64_t *arr)
 		    i, U(sm_select(m, i, true)), U(a));
 		CHECK(sm_rank(m, 0, a, true) == i + 1, "rank(0,%llu) = %zu want %zu",
 		    U(a), sm_rank(m, 0, a, true), i + 1);
-		CHECK(sm_rank(m, 0, a, false) == a - i, "rank0(0,%llu) = %zu",
+		CHECK(sm_rank(m, 0, a, false) ==
+		        (a - i > SIZE_MAX ? SIZE_MAX : a - i),
+		    "rank0(0,%llu) = %zu",
 		    U(a), sm_rank(m, 0, a, false));
 		CHECK(sm_next_member(m, before, NULL) == a, "next(%llu)",
 		    U(before));
@@ -142,6 +154,10 @@ check_reverse(sm_t *m, size_t card)
 	uint64_t x = SM_IDX_MAX;
 	size_t j;
 
+	/* A saturated count (ILP32, 2^32 or more members) does not say
+	 * which rank the top member has. */
+	if (card == SIZE_MAX)
+		return;
 	for (j = 0; j < card && j < WALK_LIMIT; j++) {
 		x = sm_prev_member(m, x, &cur);
 		CHECK(x == sm_select(m, card - 1 - j, true),
@@ -231,6 +247,10 @@ check_probes(sm_t *m, const uint64_t *probes, size_t np)
 		    sm_prev_member(m, x + 1, NULL);
 		const uint64_t nx = sm_next_member(m, x, NULL);
 
+		/* A saturated rank (ILP32, 2^32 or more members up to x) no
+		 * longer names a member for select. */
+		if (r == SIZE_MAX)
+			continue;
 		if (r == 0) {
 			CHECK(p == SM_IDX_MAX, "rank 0 at %llu but prev %llu",
 			    U(x), U(p));
@@ -413,7 +433,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			memcpy(buf, data + WIRE_HEADER, blen);
 			errno = 0;
 			sm_open(body, buf, blen);
-			/* A little-endian stream sm_deserialize accepts has a
+			/* A host-order stream sm_deserialize accepts has a
 			 * body sm_open must read to the same members, unless
 			 * a run longer than 0x7FFFF800 bits needs a split the
 			 * exact-size buffer has no room for: sm_open then
@@ -424,7 +444,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 				    memcmp(buf, data + WIRE_HEADER, blen) == 0,
 				    "sm_open ENOSPC changed the buffer");
 			} else if (check_map(body, data, size) && des_checked &&
-			    (data[5] & 1) != 0)
+			    (data[5] & 1) == host_wire_flags())
 				CHECK(sm_equals(des, body),
 				    "sm_open of an accepted body differs");
 		}

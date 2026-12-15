@@ -81,7 +81,11 @@ jobs:
       - name: Valgrind check
         run: scripts/check_memory.sh builddir
 
-  # Cross-architecture builds via qemu-user-static.
+  # Cross-architecture builds under qemu user-mode emulation.  On
+  # Ubuntu 26.04 the qemu-user package ships the static emulators
+  # as qemu-<arch>, and the separate -static package is gone.  -L
+  # points qemu at the cross toolchain's sysroot for the target's
+  # dynamic loader and libc.
   cross-arch:
     runs-on: ubuntu-latest
     strategy:
@@ -90,15 +94,15 @@ jobs:
         include:
           - arch: aarch64
             triplet: aarch64-linux-gnu
-            qemu: qemu-aarch64-static
+            qemu: qemu-aarch64
             endian: little
           - arch: riscv64
             triplet: riscv64-linux-gnu
-            qemu: qemu-riscv64-static
+            qemu: qemu-riscv64
             endian: little
           - arch: s390x
             triplet: s390x-linux-gnu
-            qemu: qemu-s390x-static
+            qemu: qemu-s390x
             endian: big
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -109,7 +113,7 @@ jobs:
           sudo apt-get install -y \
               gcc-${{ matrix.triplet }} \
               meson ninja-build pkg-config \
-              qemu-user-static binfmt-support
+              qemu-user
 
       - name: Write meson cross file
         run: |
@@ -119,7 +123,10 @@ jobs:
           c = '${{ matrix.triplet }}-gcc'
           ar = '${{ matrix.triplet }}-ar'
           strip = '${{ matrix.triplet }}-strip'
-          exe_wrapper = '${{ matrix.qemu }}'
+          exe_wrapper = ['${{ matrix.qemu }}', '-L', '/usr/${{ matrix.triplet }}']
+
+          [properties]
+          emulated = true
 
           [host_machine]
           system = 'linux'
@@ -147,7 +154,7 @@ jobs:
       - name: Install 32-bit toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib meson ninja-build pkg-config
+          sudo apt-get install -y gcc-multilib clang meson ninja-build pkg-config
       - name: Write meson ILP32 cross file
         run: |
           mkdir -p .ci
@@ -163,6 +170,10 @@ jobs:
           cpu = 'i686'
           endian = 'little'
           EOF
+      - name: No implicit 64-to-32-bit narrowing in sm.c
+        # A member index or count in a 32-bit size_t loses its high
+        # word; every narrowing in sm.c must be an explicit cast.
+        run: clang --target=i386-linux-gnu -m32 -O2 -std=c17 -D_GNU_SOURCE -Wshorten-64-to-32 -Werror -fsyntax-only -I. sm.c
       - name: Setup meson (ILP32)
         run: meson setup builddir-ilp32 --cross-file .ci/ilp32.ini
       - name: Build
@@ -266,11 +277,12 @@ jobs:
           check .hegel/include/hegel.h "$hdr_sri"
           check .hegel/lib/libhegel.so "$lib_sri"
 
+      # CFLAGS and LDFLAGS at setup time are recorded in the build files,
+      # so the Build step (a new shell) still finds hegel.h and libhegel.
       - name: Setup meson with hegel enabled
         run: |
-          export CPATH="$PWD/.hegel/include:${CPATH:-}"
-          export LIBRARY_PATH="$PWD/.hegel/lib:${LIBRARY_PATH:-}"
-          meson setup builddir-hegel -Dhegel=enabled
+          CFLAGS="-I$PWD/.hegel/include" LDFLAGS="-L$PWD/.hegel/lib" \
+            meson setup builddir-hegel -Dhegel=enabled
 
       - name: Build
         run: ninja -C builddir-hegel

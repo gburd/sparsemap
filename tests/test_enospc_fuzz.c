@@ -33,6 +33,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -188,6 +189,27 @@ iv_flip(iv_t *v, uint64_t lo, uint64_t hi)
  * (out unspecified) when a member would reach SM_IDX_MAX: sm_offset's
  * ERANGE case.
  */
+/*
+ * An int64 offset as sm_offset() can take it.  The offsets this harness
+ * draws reach 2^63, which a 32-bit ssize_t (ILP32) cannot hold, and the
+ * cast would hand sm_offset() a different shift from the one the oracle
+ * applies.  There, keep the low bits that fit, with the sign, so the
+ * oracle and the library shift by the same amount.  On LP64 every
+ * offset fits and is returned as drawn.
+ */
+static int64_t
+fit_ssize(int64_t off)
+{
+	const uint64_t mag = off < 0 ? (uint64_t)(-(off + 1)) + 1 :
+	                               (uint64_t)off;
+	int64_t m;
+
+	if (mag <= (uint64_t)SSIZE_MAX)
+		return (off);
+	m = (int64_t)(mag % ((uint64_t)SSIZE_MAX + 1));
+	return (off < 0 ? -m : m);
+}
+
 static bool
 iv_shift(iv_t *out, const iv_t *v, int64_t off)
 {
@@ -215,6 +237,14 @@ iv_shift(iv_t *out, const iv_t *v, int64_t off)
  * With the cardinality equal to the total interval length, full
  * intervals leave no room for a stray member elsewhere.
  */
+/* What a size_t count returns for a 64-bit count: the count itself, or
+ * SIZE_MAX on ILP32 when it does not fit. */
+static uint64_t
+sat(uint64_t n)
+{
+	return (n > SIZE_MAX ? SIZE_MAX : n);
+}
+
 static bool
 matches(sm_t *m, const iv_t *o)
 {
@@ -225,7 +255,8 @@ matches(sm_t *m, const iv_t *o)
 	for (i = 0; i < o->n; i++) {
 		const uint64_t len = o->hi[i] - o->lo[i];
 		total += len;
-		if ((uint64_t)sm_rank(m, o->lo[i], o->hi[i] - 1, true) != len)
+		if ((uint64_t)sm_rank(m, o->lo[i], o->hi[i] - 1, true) !=
+		    sat(len))
 			return (false);
 		if (!sm_contains(m, o->lo[i], NULL) ||
 		    !sm_contains(m, o->hi[i] - 1, NULL))
@@ -235,7 +266,7 @@ matches(sm_t *m, const iv_t *o)
 		if (sm_contains(m, o->hi[i], NULL))
 			return (false);
 	}
-	if ((uint64_t)sm_cardinality(m) != total)
+	if ((uint64_t)sm_cardinality(m) != sat(total))
 		return (false);
 	if (o->n > 0 && (sm_minimum(m) != o->lo[0] ||
 	    sm_maximum(m) != o->hi[o->n - 1] - 1))
@@ -585,10 +616,10 @@ build(rng_t *r, iv_t *o)
 	 * minimum below 1024: a chunk-mode map the small-set form could
 	 * also hold, where the demote paths run. */
 	if (!small && o->n > 0 && rnd(r) % 6 == 0) {
-		const int64_t off = rnd(r) % 2 == 0 ?
+		const int64_t off = fit_ssize(rnd(r) % 2 == 0 ?
 		    (int64_t)(rnd(r) % 6000) - 3000 :
 		    -(int64_t)(o->lo[0] % (UINT64_C(1) << 62)) +
-		        (int64_t)(rnd(r) % 1024);
+		        (int64_t)(rnd(r) % 1024));
 		iv_t shifted;
 		sm_t *s;
 		if (!iv_shift(&shifted, o, off)) {
@@ -1087,6 +1118,7 @@ op_offset(rng_t *r, step_t *st)
 		off = (int64_t)(rnd(r) >> 1) * (rnd(r) % 2 ? 1 : -1);
 		break;
 	}
+	off = fit_ssize(off);
 	snprintf(st->what, sizeof(st->what), "sm_offset(%" PRId64 ")", off);
 	erange = !iv_shift(&after, &st->o, off);
 	arm(st->fail_at);

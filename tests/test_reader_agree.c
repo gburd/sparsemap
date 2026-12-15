@@ -423,6 +423,14 @@ fail(const char *what, uint64_t at, uint64_t got, uint64_t want)
 	fprintf(stderr, "\n");
 }
 
+/* What a size_t count returns for a 64-bit count: the count itself, or
+ * SIZE_MAX on ILP32 when it does not fit. */
+static uint64_t
+sat(uint64_t n)
+{
+	return (n > SIZE_MAX ? SIZE_MAX : n);
+}
+
 #define EXPECT(what, at, got, want)                                       \
 	do {                                                              \
 		const uint64_t g_ = (uint64_t)(got);                      \
@@ -661,7 +669,8 @@ check_points(sm_t *m, const ref_t *r)
 		EXPECT("contains_cached", x, sm_contains_cached(m, x, &cache),
 		    want);
 		EXPECT("contains_many", x, many[i], want);
-		EXPECT("rank_many", x, rk[i], x == 0 ? 0 : ref_le(r, x - 1));
+		EXPECT("rank_many", x, rk[i],
+		    x == 0 ? 0 : sat(ref_le(r, x - 1)));
 		if (x != SM_IDX_MAX) {
 			EXPECT("next_member", x, sm_next_member(m, x, NULL),
 			    ref_next(r, x));
@@ -676,7 +685,7 @@ check_points(sm_t *m, const ref_t *r)
 		    sm_prev_member(m, probes[i], &pcur), ref_prev(r, probes[i]));
 	EXPECT("next_member start", 0, sm_next_member(m, SM_IDX_MAX, NULL),
 	    ref_select1(r, 0));
-	EXPECT("cardinality", 0, sm_cardinality(m), card);
+	EXPECT("cardinality", 0, sm_cardinality(m), sat(card));
 	for (i = 0; i < 48; i++) {
 		uint64_t x = probes[rng() % nprobes];
 		uint64_t y = probes[rng() % nprobes];
@@ -688,10 +697,10 @@ check_points(sm_t *m, const ref_t *r)
 		}
 		set = ref_rank(r, x, y);
 		width = (y - x == UINT64_MAX) ? UINT64_MAX : y - x + 1;
-		EXPECT("rank1", x, sm_rank(m, x, y, true), set);
-		EXPECT("rank0", x, sm_rank(m, x, y, false), width - set);
+		EXPECT("rank1", x, sm_rank(m, x, y, true), sat(set));
+		EXPECT("rank0", x, sm_rank(m, x, y, false), sat(width - set));
 	}
-	EXPECT("rank1 all", 0, sm_rank(m, 0, SM_IDX_MAX - 1, true), card);
+	EXPECT("rank1 all", 0, sm_rank(m, 0, SM_IDX_MAX - 1, true), sat(card));
 }
 
 /* Order statistics: minimum, maximum, select (both values) and
@@ -822,7 +831,7 @@ check_walks(sm_t *m, const ref_t *r)
 
 	n = 0;
 	sm_to_array(m, NULL, &n);
-	EXPECT("to_array count", 0, n, card);
+	EXPECT("to_array count", 0, n, sat(card));
 	n = WALK_MAX;
 	sm_to_array(m, arr, &n);
 	memcpy(walk_buf, arr, n * sizeof(uint64_t));
@@ -885,9 +894,10 @@ check_locator(sm_t *m, const ref_t *r)
 		}
 		set = ref_rank(r, x, y);
 		width = (y - x == UINT64_MAX) ? UINT64_MAX : y - x + 1;
-		EXPECT("locator_rank1", x, sm_locator_rank(loc, x, y, true), set);
+		EXPECT("locator_rank1", x, sm_locator_rank(loc, x, y, true),
+		    sat(set));
 		EXPECT("locator_rank0", x, sm_locator_rank(loc, x, y, false),
-		    width - set);
+		    sat(width - set));
 		EXPECT("locator_select1", k, sm_locator_select(loc, k, true),
 		    ref_select1(r, k));
 		EXPECT("locator_select0", k, sm_locator_select(loc, k, false),
@@ -911,7 +921,7 @@ check_frozen(sm_t *m, const ref_t *r)
 		fail("freeze", 0, 0, 1);
 		return;
 	}
-	EXPECT("frozen_cardinality", 0, sm_frozen_cardinality(f), card);
+	EXPECT("frozen_cardinality", 0, sm_frozen_cardinality(f), sat(card));
 	for (i = 0; i < nprobes; i++) {
 		const uint64_t x = probes[i];
 		EXPECT("frozen_contains", x, sm_frozen_contains(f, x),
@@ -1070,9 +1080,9 @@ check_pairs(sm_t *m, const ref_t *r)
 		EXPECT("subset_compare rebuild", 0, sm_subset_compare(m, b),
 		    SM_REL_EQUAL);
 		EXPECT("intersection_cardinality rebuild", 0,
-		    sm_intersection_cardinality(m, b), card);
+		    sm_intersection_cardinality(m, b), sat(card));
 		EXPECT("union_cardinality rebuild", 0,
-		    sm_union_cardinality(m, b), card);
+		    sm_union_cardinality(m, b), sat(card));
 		EXPECT("difference_cardinality rebuild", 0,
 		    sm_difference_cardinality(m, b), 0);
 		EXPECT("xor_cardinality rebuild", 0, sm_xor_cardinality(m, b),
@@ -1099,24 +1109,30 @@ check_pairs(sm_t *m, const ref_t *r)
 		const uint64_t uni = card + qc - in;
 		paired++;
 		EXPECT("intersection_cardinality", 0,
-		    sm_intersection_cardinality(m, q), in);
+		    sm_intersection_cardinality(m, q), sat(in));
 		EXPECT("union_cardinality", 0, sm_union_cardinality(m, q),
-		    card + qc - in);
+		    sat(card + qc - in));
 		EXPECT("difference_cardinality", 0,
-		    sm_difference_cardinality(m, q), card - in);
+		    sm_difference_cardinality(m, q), sat(card - in));
 		EXPECT("difference_cardinality rev", 0,
-		    sm_difference_cardinality(q, m), qc - in);
+		    sm_difference_cardinality(q, m), sat(qc - in));
 		EXPECT("xor_cardinality", 0, sm_xor_cardinality(m, q),
-		    card + qc - 2 * in);
+		    sat(card + qc - 2 * in));
 		EXPECT("overlap", 0, sm_overlap(m, q), in > 0);
 		EXPECT("is_subset", 0, sm_is_subset(m, q), in == card);
 		EXPECT("is_subset rev", 0, sm_is_subset(q, m), in == qc);
 		EXPECT("nonempty_difference", 0, sm_nonempty_difference(m, q),
 		    in < card);
-		EXPECT("jaccard_index", 0,
-		    sm_jaccard_index(m, q) ==
-		        (uni == 0 ? 0.0 : (double)in / (double)uni),
-		    1);
+		{
+			/* volatile rounds the reference to a double: on x87
+			 * the quotient is otherwise compared at 80 bits
+			 * against the library's 64-bit result. */
+			volatile double jw =
+			    uni == 0 ? 0.0 : (double)in / (double)uni;
+
+			EXPECT("jaccard_index", 0, sm_jaccard_index(m, q) == jw,
+			    1);
+		}
 		sm_free(q);
 	}
 }
@@ -1303,7 +1319,8 @@ check_ops(sm_t *m, const ref_t *r)
 			expect_serializable("offset", o);
 			if (!sm_validate(o))
 				EXPECT("offset validates", 0, 0, 1);
-			EXPECT("offset card", 0, sm_cardinality(o) <= ref_card(r),
+			EXPECT("offset card", 0,
+			    sm_cardinality(o) <= sat(ref_card(r)),
 			    1);
 		}
 		sm_free(o);

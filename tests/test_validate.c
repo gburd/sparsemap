@@ -20,6 +20,16 @@
 #include <string.h>
 #include <stdint.h>
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 #define CHECK(c)                                                              \
 	do {                                                                  \
 		if (!(c)) {                                                   \
@@ -82,7 +92,7 @@ reject(const char *name, size_t n)
 		uint32_t magic = 0x30316d73u;
 		memcpy(w, &magic, 4);
 		w[4] = 2;
-		w[5] = 1;
+		w[5] = host_wire_flags();
 		memcpy(w + 16, body, n);
 		sm_t *m = sm_deserialize(w, wn);
 		if (m != NULL && !sm_validate(m)) {
@@ -95,6 +105,45 @@ reject(const char *name, size_t n)
 		}
 		free(w);
 		sm_free(m);
+	}
+	return (0);
+}
+
+/* Stricter than reject(): the body must not load at all.  sm_open
+ * leaves the empty map, the others return NULL. */
+static int
+refuse(const char *name, size_t n)
+{
+	uint8_t w[16 + sizeof(body)] = { 0 };
+	const uint32_t magic = 0x30316d73u;
+	uint8_t *data = calloc(1, n + 64);
+	sm_t m, *c;
+
+	CHECK(data != NULL);
+	memcpy(data, body, n);
+	memset(&m, 0, sizeof m);
+	sm_open(&m, data, n + 64);
+	if (!sm_is_empty(&m)) {
+		fprintf(stderr, "FAIL %s: sm_open kept members\n", name);
+		free(data);
+		return (1);
+	}
+	free(data);
+	c = sm_open_copy(body, n, 64);
+	if (c != NULL) {
+		fprintf(stderr, "FAIL %s: sm_open_copy accepted it\n", name);
+		sm_free(c);
+		return (1);
+	}
+	memcpy(w, &magic, 4);
+	w[4] = 2;
+	w[5] = 1;
+	memcpy(w + 16, body, n);
+	c = sm_deserialize(w, 16 + n);
+	if (c != NULL) {
+		fprintf(stderr, "FAIL %s: sm_deserialize accepted it\n", name);
+		sm_free(c);
+		return (1);
 	}
 	return (0);
 }
@@ -152,6 +201,20 @@ main(void)
 	o = put(o, 0);
 	o = put(o, 3);
 	CHECK(reject("count 2^32-1", o) == 0);
+
+	/* (e) stored chunk count 2^32 + 1 over one valid chunk.  A 32-bit
+	 * size_t read it as 1, so every loader accepted the body. */
+	memset(body, 0, sizeof body);
+	o = put(0, (1ULL << 32) + 1);
+	o = put(o, 0);
+	o = put(o, 3);
+	CHECK(refuse("count 2^32+1", o) == 0);
+
+	/* A small-set header claiming 2^32 - 1 words: on a 32-bit size_t
+	 * the body size 8 + 8 * (2^32 - 1) wraps to 0. */
+	memset(body, 0, sizeof body);
+	o = put(0, (1ULL << 63) | 0xFFFFFFFFULL);
+	CHECK(refuse("small 2^32-1 words", o) == 0);
 
 	/* (d) two RLE chunks whose spans overlap: start 0 with cap 4096
 	 * covers [0, 4096), the second starts at 2048 (< 4096). */

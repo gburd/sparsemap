@@ -206,7 +206,7 @@ header itself.
 | `sm_flip_range()` | Complement every bit in `[lo, hi)`: set bits become unset and vice versa. |
 | `sm_free()` | Dispose of a sparsemap, regardless of allocation lineage. |
 | `sm_freeze()` | Build a frozen copy of \a map. |
-| `sm_frozen_cardinality()` | Number of members (0 for NULL). */ |
+| `sm_frozen_cardinality()` | Number of members (0 for NULL), saturated at SIZE_MAX. */ |
 | `sm_frozen_contains()` | Membership test; equals sm_contains() on the source map. */ |
 | `sm_frozen_deserialize()` | Read a frozen map written by sm_frozen_serialize(). |
 | `sm_frozen_free()` | Release a frozen map (NULL-safe). */ |

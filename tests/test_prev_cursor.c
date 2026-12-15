@@ -285,6 +285,11 @@ any_cursor_state(void)
 	return (0);
 }
 
+/*
+ * A SPARSEMAP_DIAGNOSTIC build checks the map's invariants on every call,
+ * an O(map) walk, so its time says nothing about the cursor: it checks the
+ * answers only.
+ */
 static int
 cost(void)
 {
@@ -294,14 +299,15 @@ cost(void)
 	sm_t *m = sm_create(256);
 	sm_cursor_t c = SM_CURSOR_INIT;
 	double t0, ms;
+	int rc = 1;
 
 	if (m == NULL || ids == NULL)
-		return (1);
+		goto out;
 	for (i = 0; i < nchunks; i++)
 		for (k = 0; k < per; k++)
 			ids[i * per + k] = i * 10000 + 3 * k; /* mixed words */
 	if (!sm_add_many_grow(&m, ids, nchunks * per))
-		return (1);
+		goto out;
 	t0 = now_ms();
 	i = SM_IDX_MAX;
 	while ((i = sm_prev_member(m, i, &c)) != SM_IDX_MAX)
@@ -310,17 +316,21 @@ cost(void)
 	if (seen != nchunks * per) {
 		fprintf(stderr, "FAIL reverse scan saw %llu members\n",
 		    (unsigned long long)seen);
-		return (1);
+		goto out;
 	}
+#ifndef SPARSEMAP_DIAGNOSTIC
 	if (ms >= PREV_CEILING_MS) {
 		fprintf(stderr, "FAIL reverse scan of %llu members took %.3f ms\n",
 		    (unsigned long long)seen, ms);
-		return (1);
+		goto out;
 	}
+#endif
 	printf("reverse scan with cursor: %.3f ms\n", ms);
+	rc = 0;
+out:
 	sm_free(m);
 	free(ids);
-	return (0);
+	return (rc);
 }
 
 int
