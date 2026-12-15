@@ -222,8 +222,10 @@ main(void)
 		if (sm_next_member(m, SM_IDX_MAX, NULL) != min)
 			fail("next_member", round, 0,
 			    sm_next_member(m, SM_IDX_MAX, NULL), min);
+		/* The unset tail is ~2^64 positions: SIZE_MAX on ILP32. */
 		if (sm_rank(m, 1u << 30, SM_IDX_MAX - 1, false) !=
-		    (size_t)(SM_IDX_MAX - (1u << 30)))
+		    (SIZE_MAX < UINT64_MAX ? SIZE_MAX :
+		                             (size_t)(SM_IDX_MAX - (1u << 30))))
 			fail("rank0 tail", round, 0, 0, 0);
 		sm_free(m);
 	}

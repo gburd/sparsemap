@@ -129,7 +129,9 @@ check_members(sm_t *m, size_t card, uint64_t *arr)
 		    i, U(sm_select(m, i, true)), U(a));
 		CHECK(sm_rank(m, 0, a, true) == i + 1, "rank(0,%llu) = %zu want %zu",
 		    U(a), sm_rank(m, 0, a, true), i + 1);
-		CHECK(sm_rank(m, 0, a, false) == a - i, "rank0(0,%llu) = %zu",
+		CHECK(sm_rank(m, 0, a, false) ==
+		        (a - i > SIZE_MAX ? SIZE_MAX : a - i),
+		    "rank0(0,%llu) = %zu",
 		    U(a), sm_rank(m, 0, a, false));
 		CHECK(sm_next_member(m, before, NULL) == a, "next(%llu)",
 		    U(before));
@@ -152,6 +154,10 @@ check_reverse(sm_t *m, size_t card)
 	uint64_t x = SM_IDX_MAX;
 	size_t j;
 
+	/* A saturated count (ILP32, 2^32 or more members) does not say
+	 * which rank the top member has. */
+	if (card == SIZE_MAX)
+		return;
 	for (j = 0; j < card && j < WALK_LIMIT; j++) {
 		x = sm_prev_member(m, x, &cur);
 		CHECK(x == sm_select(m, card - 1 - j, true),
@@ -241,6 +247,10 @@ check_probes(sm_t *m, const uint64_t *probes, size_t np)
 		    sm_prev_member(m, x + 1, NULL);
 		const uint64_t nx = sm_next_member(m, x, NULL);
 
+		/* A saturated rank (ILP32, 2^32 or more members up to x) no
+		 * longer names a member for select. */
+		if (r == SIZE_MAX)
+			continue;
 		if (r == 0) {
 			CHECK(p == SM_IDX_MAX, "rank 0 at %llu but prev %llu",
 			    U(x), U(p));

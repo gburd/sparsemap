@@ -129,6 +129,13 @@ check_unset_x(const char *name, sm_t *m, const oracle_t *o, uint64_t x)
 		    0);
 		return;
 	}
+	/* sm_rank saturates at SIZE_MAX, so on ILP32 a rank past 2^32 - 1
+	 * comes back as SIZE_MAX and no longer names x for select0. */
+	if (k > SIZE_MAX) {
+		check_eq(name, "rank0(0, x-1) saturated at", x,
+		    sm_rank(m, 0, x - 1, false), SIZE_MAX);
+		return;
+	}
 	check_eq(name, "rank0(0, x-1) at", x, sm_rank(m, 0, x - 1, false),
 	    k);
 	check_eq(name, "select0(rank0) at", x,
@@ -142,8 +149,15 @@ check_rank(const char *name, sm_t *m, const oracle_t *o, uint64_t x,
 	const uint64_t set = count_le(o, y) - (x == 0 ? 0 : count_le(o, x - 1));
 	const uint64_t width = y - x + 1;
 
-	if (width == 0 || width > SIZE_MAX)
-		return; /* the unset count does not fit a size_t */
+	if (width == 0)
+		return; /* the full universe: no width to compare */
+	if (width > SIZE_MAX) {
+		/* The unset count does not fit a size_t (ILP32): saturated. */
+		check_eq(name, "rank1 at x", x, sm_rank(m, x, y, true), set);
+		check_eq(name, "rank0 saturated at x", x,
+		    sm_rank(m, x, y, false), SIZE_MAX);
+		return;
+	}
 	check_eq(name, "rank1 at x", x, sm_rank(m, x, y, true), set);
 	check_eq(name, "rank0 at x", x, sm_rank(m, x, y, false),
 	    width - set);
@@ -241,9 +255,8 @@ run_checks(const char *name, sm_t *m, const oracle_t *o)
 		check_rank(name, m, o, x, y);
 	}
 	check_rank(name, m, o, 0, top);
-	/* An unset count over 2^64 - 1 positions only fits a 64-bit size_t. */
-	if (sizeof(size_t) >= sizeof(uint64_t))
-		check_rank(name, m, o, 0, SM_IDX_MAX - 1);
+	/* An unset count over 2^64 - 1 positions saturates on ILP32. */
+	check_rank(name, m, o, 0, SM_IDX_MAX - 1);
 
 	/* 4. select1. */
 	for (i = 0; i < o->n; i++) {

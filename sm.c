@@ -423,6 +423,19 @@ __sm_end(uint64_t start, uint64_t n)
 }
 
 /*
+ * A 64-bit count as the size_t the public counting functions return,
+ * saturated at SIZE_MAX.  Counts are kept in uint64_t internally; on an
+ * ILP32 host one can exceed size_t (a run of 2^33 bits), and a plain
+ * cast would hand back the count modulo 2^32.  On LP64 this is the
+ * identity.
+ */
+static inline size_t
+__sm_size_sat(uint64_t n)
+{
+	return (n > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)n);
+}
+
+/*
  * Unaligned-safe load and store helpers.
  *
  * sparsemap's on-disk layout places the 8-byte chunk-count header and
@@ -6759,6 +6772,17 @@ sm_maximum(const sm_t *map)
 }
 
 /**
+ * @brief Counts the number of elements in a sparse map.
+ *
+ * This function returns the total count of elements stored in a given
+ * sm_t instance by invoking the sm_rank function.
+ *
+ * @param[in] map A pointer to the sm_t instance to be counted.
+ * @return The total number of elements in the sparse map.
+ */
+static uint64_t __sm_count_const(const sm_t *map);
+
+/**
  * @brief Calculates the fill factor of a sparse map.
  *
  * This function computes the fill factor of a sparse map by determining
@@ -6771,14 +6795,14 @@ sm_maximum(const sm_t *map)
 double
 sm_fill_factor(sm_t *map)
 {
-	size_t rank;
+	uint64_t rank;
 	uint64_t lo;
 	uint64_t hi;
 	uint64_t range;
 	if (map == NULL)
 		return (0.0);
 	__sm_check_invariants(map);
-	rank = sm_rank(map, 0, SM_IDX_MAX, true);
+	rank = __sm_count_const(map);
 	if (rank == 0) {
 		return (0.0);
 	}
@@ -6851,28 +6875,19 @@ sm_get_size(sm_t *map)
 	return (SM_SIZEOF_OVERHEAD);
 }
 
-/**
- * @brief Counts the number of elements in a sparse map.
- *
- * This function returns the total count of elements stored in a given
- * sm_t instance by invoking the sm_rank function.
- *
- * @param[in] map A pointer to the sm_t instance to be counted.
- * @return The total number of elements in the sparse map.
- */
-static uint64_t __sm_count_const(const sm_t *map);
-
 size_t
 sm_cardinality(sm_t *map)
 {
-	size_t count;
+	uint64_t count;
 	if (map == NULL)
 		return (0);
 	if (__sm_card_is_valid(map))
 		return (__sm_card_get(map));
-	count = (size_t)__sm_count_const(map);
-	__sm_card_store(map, count);
-	return (count);
+	count = __sm_count_const(map);
+	/* NB: a count that saturates is never cached (SIZE_MAX is the
+	 * uncacheable value), so __sm_count_const() recounts it exactly. */
+	__sm_card_store(map, __sm_size_sat(count));
+	return (__sm_size_sat(count));
 }
 
 /* -------------------------------------------------------------------
@@ -9496,7 +9511,7 @@ sm_union_cardinality(const sm_t *a, const sm_t *b)
 		return (sm_cardinality((sm_t *)a));
 	uni = __sm_count_const(a) + __sm_count_const(b) -
 	    __sm_pair_inter_count(a, b);
-	return ((size_t)uni);
+	return (__sm_size_sat(uni));
 }
 
 size_t
@@ -9506,7 +9521,7 @@ sm_intersection_cardinality(const sm_t *a, const sm_t *b)
 	if (sm_is_empty(a) || sm_is_empty(b))
 		return (0);
 	inter = __sm_pair_inter_count(a, b);
-	return ((size_t)inter);
+	return (__sm_size_sat(inter));
 }
 
 size_t
@@ -9519,7 +9534,7 @@ sm_difference_cardinality(const sm_t *a, const sm_t *b)
 		return (sm_cardinality((sm_t *)a));
 	ca = __sm_count_const(a);
 	inter = __sm_pair_inter_count(a, b);
-	return ((size_t)(ca - inter));
+	return (__sm_size_sat(ca - inter));
 }
 
 bool
@@ -10311,7 +10326,7 @@ sm_xor_cardinality(const sm_t *a, const sm_t *b)
 		return (sm_cardinality((sm_t *)a));
 	inter = __sm_pair_inter_count(a, b);
 	uni = __sm_count_const(a) + __sm_count_const(b) - inter;
-	return ((size_t)(uni - inter));
+	return (__sm_size_sat(uni - inter));
 }
 
 sm_t *
@@ -11129,6 +11144,10 @@ sm_serialize(const sm_t *map, uint8_t *out, size_t out_size)
 
 	cardinality =
 	    (map == NULL || sm_is_empty(map)) ? 0 : sm_cardinality((sm_t *)map);
+	/* The wire holds the exact count, which sm_cardinality() saturates
+	 * at SIZE_MAX on ILP32. */
+	if (cardinality == SIZE_MAX)
+		cardinality = __sm_count_const(map);
 	flags = __sm_host_is_little_endian() ? SM_WIRE_FLAG_LE : 0;
 
 	/* Header: writes via memcpy so it works on strict-alignment cpus. */
@@ -12390,6 +12409,9 @@ fail:
  * Split, select, rank, and span
  * ------------------------------------------------------------------- */
 
+static uint64_t __sm_rank_vec(sm_t *map, uint64_t begin, uint64_t end,
+    bool value, __sm_bitvec_t *vec);
+
 static uint64_t
 __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 {
@@ -12434,7 +12456,9 @@ __sm_split_body(sm_t *map, uint64_t idx, sm_t *other)
 		const uint64_t begin = sm_minimum(map);
 		const uint64_t end = sm_maximum(map);
 		if (begin != end) {
-			const size_t rank = sm_rank(map, begin, end, true);
+			__sm_bitvec_t vec;
+			const uint64_t rank =
+			    __sm_rank_vec(map, begin, end, true, &vec);
 			idx = sm_select(map, rank / 2, true);
 		} else {
 			return (SM_IDX_MAX);
@@ -12966,14 +12990,14 @@ sm_select(sm_t *map, uint64_t n, bool value)
 	}
 }
 
-static size_t
+static uint64_t
 __sm_rank_vec(sm_t *map, uint64_t begin, uint64_t end, bool value,
     __sm_bitvec_t *vec)
 {
 	uint64_t span_width;
-	size_t width;
+	uint64_t width;
 	size_t count;
-	size_t set = 0;
+	uint64_t set = 0;
 	uint8_t *p;
 	size_t i;
 	(void)vec; /* retained for ABI/signature compatibility */
@@ -12986,16 +13010,15 @@ __sm_rank_vec(sm_t *map, uint64_t begin, uint64_t end, bool value,
 	/*
 	 * Range width as a count.  When [begin, end] spans the entire
 	 * 64-bit universe (begin == 0, end == UINT64_MAX) the +1
-	 * overflows to 0; size_t saturates instead so the derived unset
+	 * overflows to 0; the width saturates instead so the derived unset
 	 * count below stays meaningful.  A full-universe unset query is
 	 * degenerate (the answer is ~2^64) but must not wrap.
 	 */
 	span_width = end - begin;
-	width =
-	    (span_width == UINT64_MAX) ? SIZE_MAX : (size_t)(span_width + 1);
+	width = (span_width == UINT64_MAX) ? UINT64_MAX : span_width + 1;
 
 	if (__sm_is_small(map)) {
-		set = __sm_small_rank1(map, begin, end);
+		set = (uint64_t)__sm_small_rank1(map, begin, end);
 		return (value ? set : width - set);
 	}
 
@@ -13068,15 +13091,15 @@ __sm_rank_vec(sm_t *map, uint64_t begin, uint64_t end, bool value,
 		from = (size_t)(ov_lo - chunk_lo);
 		to = (size_t)(ov_hi_incl - chunk_lo);
 
-		set += __sm_chunk_rank(&rank, true, &chunk, from, to);
+		set += (uint64_t)__sm_chunk_rank(&rank, true, &chunk, from, to);
 		p += chunk_size;
 	}
 
 	if (value) {
 		return (set);
 	}
-	__sm_assert((uint64_t)set <= width);
-	return ((size_t)(width - set));
+	__sm_assert(set <= width);
+	return (width - set);
 }
 
 size_t
@@ -13086,14 +13109,14 @@ sm_rank(sm_t *map, uint64_t begin, uint64_t end, bool value)
 	if (map == NULL)
 		return (0);
 	__sm_check_invariants(map);
-	return (__sm_rank_vec(map, begin, end, value, &vec));
+	return (__sm_size_sat(__sm_rank_vec(map, begin, end, value, &vec)));
 }
 
 uint64_t
 sm_span(sm_t *map, uint64_t idx, size_t len, bool value)
 {
 	__sm_bitvec_t vec = 0;
-	size_t nth;
+	uint64_t nth;
 	uint64_t offset;
 	if (map == NULL)
 		return (SM_IDX_MAX);
@@ -13105,11 +13128,11 @@ sm_span(sm_t *map, uint64_t idx, size_t len, bool value)
 	/* When skipping forward to `idx` offset in the map we can determine how
 	 * many selects we can avoid by taking the rank of the range and starting
 	 * at that bit. */
-	nth = (idx == 0) ? 0 : sm_rank(map, 0, idx - 1, value);
+	nth = (idx == 0) ? 0 : __sm_rank_vec(map, 0, idx - 1, value, &vec);
 	/* Find the first bit that matches value, then... */
 	offset = sm_select(map, nth, value);
 	do {
-		size_t rank;
+		uint64_t rank;
 		int amt = 1;
 		/* A run of len bits from here would pass 2^64, and the start
 		 * only moves right.  Without this, an unset span longer than
@@ -13140,7 +13163,7 @@ sm_span(sm_t *map, uint64_t idx, size_t len, bool value)
 				amt++;
 			}
 		}
-		nth += (size_t)amt;
+		nth += (uint64_t)amt;
 		offset = sm_select(map, nth, value);
 	} while (SM_FOUND(offset));
 
@@ -13860,7 +13883,7 @@ sm_frozen_size(const sm_frozen_t *f)
 size_t
 sm_frozen_cardinality(const sm_frozen_t *f)
 {
-	return (f == NULL ? 0 : (size_t)f->n);
+	return (f == NULL ? 0 : __sm_size_sat(f->n));
 }
 
 bool
@@ -13882,7 +13905,7 @@ sm_frozen_rank(const sm_frozen_t *f, uint64_t x, uint64_t y)
 		return (0);
 	}
 	upto = (y >= f->max) ? f->n : __sm_ef_rank_lt(f, y + 1);
-	return ((size_t)(upto - __sm_ef_rank_lt(f, x)));
+	return (__sm_size_sat(upto - __sm_ef_rank_lt(f, x)));
 }
 
 uint64_t
@@ -14817,13 +14840,13 @@ sm_locator_rank(const sm_locator_t *loc, uint64_t lo, uint64_t hi, bool value)
 		set -= __sm_loc_upto(loc, lo - 1);
 	}
 	if (value) {
-		return ((size_t)set);
+		return (__sm_size_sat(set));
 	}
 	/* Unset = width - set, with the width saturated exactly as sm_rank
 	 * saturates it for the full 2^64 range. */
 	span = hi - lo;
-	return ((span == UINT64_MAX ? SIZE_MAX : (size_t)(span + 1)) -
-	    (size_t)set);
+	return (__sm_size_sat((span == UINT64_MAX ? UINT64_MAX : span + 1) -
+	    set));
 }
 
 uint64_t
@@ -14908,7 +14931,7 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 	uint8_t *base;
 	uint8_t *p;
 	size_t stream_end;
-	size_t running = 0; /* set bits in the chunks before p */
+	uint64_t running = 0; /* set bits in the chunks before p */
 	size_t q = 0;
 	size_t i;
 	if (n == 0) {
@@ -14957,14 +14980,15 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 		/* Queries at or below this chunk's start: nothing of it is
 		 * below them. */
 		while (q < n && idxs[q] <= (uint64_t)s) {
-			out[q] = running;
+			out[q] = __sm_size_sat(running);
 			q++;
 		}
 		/* Queries inside the chunk.  idx - s < cap rather than
 		 * idx < s + cap: the chunk that ends at 2^64 wraps s + cap. */
 		while (q < n && idxs[q] - (uint64_t)s < cap) {
-			out[q] = running + __sm_chunk_rank(&rank, true, &chunk,
-			    0, (size_t)(idxs[q] - (uint64_t)s) - 1);
+			out[q] = __sm_size_sat(running +
+			    __sm_chunk_rank(&rank, true, &chunk, 0,
+			        (size_t)(idxs[q] - (uint64_t)s) - 1));
 			q++;
 		}
 		running += __sm_chunk_rank(&rank, true, &chunk, 0, cap - 1);
@@ -14979,7 +15003,7 @@ sm_rank_many(const sm_t *map, const uint64_t *idxs, size_t *out, size_t n)
 
 	/* Queries past the last chunk see every set bit. */
 	for (; q < n; q++) {
-		out[q] = running;
+		out[q] = __sm_size_sat(running);
 	}
 }
 

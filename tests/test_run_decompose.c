@@ -293,8 +293,11 @@ main(void)
 		sm_add_grow(&s, (UINT64_C(1) << 33) - 1);
 		sm_add_grow(&s, UINT64_C(1) << 33);
 		check(sm_intersection_cardinality(r, s) == 2, "rle edge inter", 0);
+		/* 2^33 - 4094 members: SIZE_MAX on ILP32. */
 		check(sm_union_cardinality(r, s) ==
-		    (UINT64_C(1) << 33) - 4096 + 2, "rle edge union", 0);
+		    (SIZE_MAX < UINT64_MAX ? SIZE_MAX :
+		                             (UINT64_C(1) << 33) - 4096 + 2),
+		    "rle edge union", 0);
 		check(sm_difference_cardinality(s, r) == 2, "rle edge diff", 0);
 		sm_free(r);
 		sm_free(s);

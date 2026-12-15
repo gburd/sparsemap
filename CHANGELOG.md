@@ -5,6 +5,27 @@ Notable changes per release.  The Rust port keeps its own log in
 across the C library, the Rust crate and the Python binding, so a
 release exists even where one of them is functionally unchanged.
 
+## Unreleased
+
+### Fixed
+
+- **32-bit hosts gave wrong answers for members at or above 2^32**, and
+  have since 5.7.0.  The library kept member indices and counts in
+  `size_t` in many places, which on an ILP32 host (i386, armv7) drops
+  the high word.  `sm_split` moved the wrong members out of a chunk
+  above 2^32; `sm_union`, `sm_intersection`, `sm_difference` and the
+  run emitters lost or misplaced members past 2^32; `sm_offset`
+  misplaced runs whose new start is past 2^32; and a small map answered
+  `sm_contains` for 2^38 + 5 with bit 5, which `sm_remove(2^38 + 5)`
+  then cleared.  Every such index is now 64-bit.  64-bit hosts are
+  unchanged and write the same bytes.
+- **Counts returned as `size_t` saturate at `SIZE_MAX` on 32-bit
+  hosts** instead of wrapping modulo 2^32.  That covers
+  `sm_cardinality`, `sm_rank`, `sm_rank_many`, `sm_locator_rank`,
+  `sm_frozen_cardinality`, `sm_frozen_rank` and the `sm_*_cardinality`
+  pair counts.  A map of 2^33 members used to report 0.  The wire
+  header still records the exact count.  Signatures are unchanged.
+
 ## 5.11.0
 
 Small maps up to 4096 bits are stored as PostgreSQL's `Bitmapset` stores

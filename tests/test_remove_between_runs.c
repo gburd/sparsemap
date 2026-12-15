@@ -124,7 +124,9 @@ check(sm_t *m, const struct oracle *o, uint64_t lo, uint64_t hi,
 	size_t i;
 
 	CHECK(sm_validate(m), "%s: sm_validate", what);
-	CHECK((uint64_t)sm_cardinality(m) == o_card(o),
+	/* sm_cardinality saturates at SIZE_MAX on ILP32. */
+	CHECK((uint64_t)sm_cardinality(m) ==
+	        (o_card(o) > SIZE_MAX ? SIZE_MAX : o_card(o)),
 	    "%s: cardinality %zu want %llu", what, sm_cardinality(m),
 	    (unsigned long long)o_card(o));
 	if (!window_ok(m, o, lo, hi, what))

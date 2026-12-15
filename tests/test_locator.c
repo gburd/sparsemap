@@ -64,6 +64,14 @@
 
 #define CHUNK 2048u
 
+/* What a size_t count returns for a 64-bit count: the count itself, or
+ * SIZE_MAX on ILP32 when it does not fit. */
+static uint64_t
+sat(uint64_t n)
+{
+	return (n > SIZE_MAX ? SIZE_MAX : n);
+}
+
 static uint64_t rs = 0x9E3779B97F4A7C15ULL;
 
 static uint64_t
@@ -464,7 +472,7 @@ check_fresh(sm_t *m, const set_t *s, const char *what)
 			    (unsigned long long)lo, (unsigned long long)hi);
 		if (hi - lo < UINT64_MAX)
 			CHECK(sm_locator_rank(loc, lo, hi, false) ==
-			        (size_t)(hi - lo + 1) - r1,
+			        sat(hi - lo + 1 - r1),
 			    "%s rank0 oracle", what);
 		CHECK(sm_locator_rank(loc, hi, lo, true) == (lo == hi ? r1 : 0),
 		    "%s inverted range", what);
@@ -572,9 +580,10 @@ huge_runs(void)
 			    (x < lo ? 0 : (x >= hi ? hi - lo : x - lo + 1));
 			CHECK(sm_locator_contains(loc, x) == in,
 			    "huge contains %llu", (unsigned long long)x);
-			CHECK(sm_locator_rank(loc, 0, x, true) == upto,
+			CHECK(sm_locator_rank(loc, 0, x, true) == sat(upto),
 			    "huge rank %llu", (unsigned long long)x);
-			CHECK(sm_locator_rank(loc, 0, x, false) == x + 1 - upto,
+			CHECK(sm_locator_rank(loc, 0, x, false) ==
+			        sat(x + 1 - upto),
 			    "huge rank0 %llu", (unsigned long long)x);
 			CHECK(sm_locator_next_member(loc, x) ==
 			        (x + 1 < lo ? lo : x + 1 < hi ? x + 1

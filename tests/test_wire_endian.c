@@ -229,6 +229,27 @@ corrupt(void)
 	return (0);
 }
 
+/* The header records the exact count even where sm_cardinality
+ * saturates: 2^33 members is SIZE_MAX on ILP32, the same bytes on the
+ * wire on every host. */
+static int
+big_count(void)
+{
+	sm_t *m = sm_create(1024);
+	uint64_t card;
+	size_t n;
+	uint8_t *s;
+
+	CHECK(m != NULL && sm_add_range(m, 0, UINT64_C(1) << 33));
+	s = serialize(m, &n);
+	CHECK(s != NULL);
+	memcpy(&card, s + 8, sizeof(card)); /* host order, as written */
+	CHECK(card == UINT64_C(1) << 33);
+	free(s);
+	sm_free(m);
+	return (0);
+}
+
 int
 main(void)
 {
@@ -240,7 +261,7 @@ main(void)
 				fprintf(stderr, "  shape %d rep %d\n", shape, rep);
 				return (1);
 			}
-	if (corrupt() != 0)
+	if (corrupt() != 0 || big_count() != 0)
 		return (1);
 	printf("test_wire_endian: ok\n");
 	return (0);
