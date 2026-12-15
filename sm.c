@@ -2144,7 +2144,11 @@ __sm_get_chunk_count(const sm_t *map)
 	if (map->m_data_used < SM_SIZEOF_OVERHEAD) {
 		return (0);
 	}
-	return ((size_t)__sm_load_u64(&map->m_data[0]));
+	/* The slot is 64 bits on the wire.  On ILP32 a count above SIZE_MAX
+	 * saturates rather than wrapping: 2^32 + k chunks must read as more
+	 * chunks than the body holds, which every reader's walk rejects, not
+	 * as a valid-looking k. */
+	return (__sm_size_sat(__sm_load_u64(&map->m_data[0])));
 }
 
 /**
@@ -4660,9 +4664,13 @@ sm_open(sm_t *map, uint8_t *data, const size_t size)
 	/* Small-set body: the header word's top bit is set.  Its size is
 	 * fixed by the word count; don't run the chunk walk on it. */
 	if (__sm_is_small(map)) {
-		const size_t nwords = __sm_small_nwords(map);		map->m_data_used =
+		/* Bound the word count before sizing it: on ILP32, 2^32 - 1
+		 * words times 8 wraps to a size that fits. */
+		const size_t nwords = __sm_small_nwords(map);
+		map->m_data_used =
 		    SM_SIZEOF_OVERHEAD + nwords * sizeof(uint64_t);
-		if (map->m_data_used > __sm_cap(map) || !sm_validate(map)) {
+		if (nwords > SM_SMALL_MAX_WORDS ||
+		    map->m_data_used > __sm_cap(map) || !sm_validate(map)) {
 			__sm_store_u64(&map->m_data[0], 0);
 			map->m_data_used = SM_SIZEOF_OVERHEAD;
 		}
@@ -4721,7 +4729,8 @@ sm_open_copy(const uint8_t *data, size_t n, size_t slack)
 			const size_t nwords = __sm_small_nwords(m);
 			m->m_data_used =
 			    SM_SIZEOF_OVERHEAD + nwords * sizeof(uint64_t);
-			if (m->m_data_used > n || !sm_validate(m)) {
+			if (nwords > SM_SMALL_MAX_WORDS ||
+			    m->m_data_used > n || !sm_validate(m)) {
 				sm_free(m);
 				return (NULL);
 			}
