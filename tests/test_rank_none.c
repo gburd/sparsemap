@@ -25,6 +25,16 @@
 
 #include "sm.h"
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 static uint64_t rng_state = UINT64_C(0x2545f4914f6cdd1d);
 
 static uint64_t
@@ -153,9 +163,14 @@ main(void)
 			;
 		while (!add_chunk(buf, &off, second, oracle))
 			;
-		memcpy(buf, "sm10", 4);
+		/* The magic is a host-order uint32_t, like the body. */
+		{
+			const uint32_t magic = 0x30316d73u;
+
+			memcpy(buf, &magic, 4);
+		}
 		buf[4] = 2;
-		buf[5] = 1;
+		buf[5] = host_wire_flags();
 		buf[6] = buf[7] = 0;
 		put(buf + 8, 0);
 		put(buf + 16, 2);

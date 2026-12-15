@@ -280,7 +280,8 @@ add_reduced_capacity_full(void)
 
 /* sm_add that fails for room after its chunk could merge with the
  * neighbour into a run: the failed add must not merge.  The body is a
- * set-op result the review fuzzer found, little-endian words. */
+ * set-op result the review fuzzer found, as host-order words (sm_open_copy
+ * reads host byte order). */
 static void
 add_then_coalesce_full(void)
 {
@@ -294,18 +295,11 @@ add_then_coalesce_full(void)
 		UINT64_C(0x0000000000001000), UINT64_C(0x0000000000000bff), UINT64_C(0x07ffffffffffffff),
 		UINT64_C(0x0000000000004800), UINT64_C(0x0000200000000000), UINT64_C(0x0000004000000000),
 	};
-	uint8_t bytes[sizeof(body)];
 	sm_t *m;
 	snap_t s;
 	uint64_t rc;
 	int err;
-	size_t i;
-	for (i = 0; i < sizeof(body) / 8; i++) {
-		int b;
-		for (b = 0; b < 8; b++)
-			bytes[i * 8 + (size_t)b] = (uint8_t)(body[i] >> (8 * b));
-	}
-	m = sm_open_copy(bytes, sizeof(bytes), 0);
+	m = sm_open_copy((const uint8_t *)body, sizeof(body), 0);
 	if (m == NULL) {
 		fprintf(stderr, "add_then_coalesce_full: body rejected\n");
 		failures++;

@@ -40,6 +40,16 @@
 #include <string.h>
 #include <sys/types.h>
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 static int failures = 0;
 
 #define CHECK(cond, msg)                                              \
@@ -137,7 +147,7 @@ expect_rejected(const uint8_t *body, size_t n, const char *tag)
 		}
 		memcpy(w, &magic, 4);
 		w[4] = 2;
-		w[5] = 1;
+		w[5] = host_wire_flags();
 		memcpy(w + 16, body, n);
 		{
 			sm_t *m = sm_deserialize(w, wn);
@@ -248,7 +258,7 @@ main(void)
 		memset(wire, 0, sizeof wire);
 		memcpy(wire, &magic, 4);
 		wire[4] = 2;
-		wire[5] = 1;
+		wire[5] = host_wire_flags();
 		memcpy(wire + 16, w, sizeof w);
 		d = sm_deserialize(wire, sizeof wire);
 		memset(&opened, 0, sizeof opened);

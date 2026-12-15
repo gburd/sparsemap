@@ -19,8 +19,8 @@
  * must round-trip: sm_deserialize accepts the writer's output, the
  * result is sm_equals to the map with the same hash and cardinality,
  * and serializing it again gives the same bytes.  When sm_deserialize
- * accepts a little-endian stream, sm_open of its body must accept it
- * too and hold the same members.
+ * accepts a stream in the host's byte order, sm_open of its body must
+ * accept it too and hold the same members.
  *
  * A violation prints what failed and aborts, so libFuzzer saves the
  * input.  Member-by-member checks look at the first WALK_LIMIT members
@@ -42,6 +42,16 @@
 #include <string.h>
 
 #include <sm.h>
+
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static int
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
 
 #define FUZZ_MAX_INPUT 65536
 #define WALK_LIMIT 256
@@ -413,7 +423,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			memcpy(buf, data + WIRE_HEADER, blen);
 			errno = 0;
 			sm_open(body, buf, blen);
-			/* A little-endian stream sm_deserialize accepts has a
+			/* A host-order stream sm_deserialize accepts has a
 			 * body sm_open must read to the same members, unless
 			 * a run longer than 0x7FFFF800 bits needs a split the
 			 * exact-size buffer has no room for: sm_open then
@@ -424,7 +434,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 				    memcmp(buf, data + WIRE_HEADER, blen) == 0,
 				    "sm_open ENOSPC changed the buffer");
 			} else if (check_map(body, data, size) && des_checked &&
-			    (data[5] & 1) != 0)
+			    (data[5] & 1) == host_wire_flags())
 				CHECK(sm_equals(des, body),
 				    "sm_open of an accepted body differs");
 		}

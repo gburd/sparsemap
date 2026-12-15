@@ -48,6 +48,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 #define MAXN  64
 #define T(x)  (UINT64_MAX - (uint64_t)(x)) /* 2^64 - 1 - x */
 #define TOPC  (UINT64_MAX - 2047)          /* 2^64 - 2048 */
@@ -688,7 +698,14 @@ idx_max_decoders(void)
 	data = sm_get_data(m);
 	len = sm_get_size(m);
 	CHECK(len == 32, "one sparse chunk with one payload word (%zu)", len);
-	data[len - 1] |= 0x80;
+	{
+		uint64_t w;
+
+		/* The body is host-order words; set bit 63 of the last one. */
+		memcpy(&w, data + len - 8, 8);
+		w |= UINT64_C(1) << 63;
+		memcpy(data + len - 8, &w, 8);
+	}
 	CHECK(!sm_validate(m), "sm_validate accepts bit 2^64 - 1");
 	o = sm_open_copy(data, len, 0);
 	CHECK(o == NULL || sm_is_empty(o), "sm_open_copy accepts it");
@@ -711,7 +728,7 @@ idx_max_decoders(void)
 		memset(buf, 0, 16);
 		memcpy(buf, &magic, 4);
 		buf[4] = 2;
-		buf[5] = 1;
+		buf[5] = host_wire_flags();
 		memcpy(buf + 8, &card, 8);
 		memcpy(buf + 16, data, len);
 		o = sm_deserialize(buf, 16 + len);
@@ -719,7 +736,13 @@ idx_max_decoders(void)
 		sm_free(o);
 		free(buf);
 	}
-	data[len - 1] &= 0x7f;
+	{
+		uint64_t w;
+
+		memcpy(&w, data + len - 8, 8);
+		w &= ~(UINT64_C(1) << 63);
+		memcpy(data + len - 8, &w, 8);
+	}
 	CHECK(sm_validate(m), "restored");
 
 	/* A frozen stream claiming maximum SM_IDX_MAX. */

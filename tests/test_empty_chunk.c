@@ -32,6 +32,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The wire header's endian flag for a body in host byte order, as
+ * sm_serialize writes it: 0x01 on a little-endian host, 0 on a big one. */
+static uint8_t
+host_wire_flags(void)
+{
+	const uint16_t one = 1;
+
+	return (((const uint8_t *)&one)[0] == 1 ? 1 : 0);
+}
+
 static int failures;
 
 #define CHECK(c, ...)                                                       \
@@ -204,7 +214,7 @@ readers(void)
 
 			memcpy(wire, &magic, 4);
 			wire[4] = 2;
-			wire[5] = 1;
+			wire[5] = host_wire_flags();
 			memcpy(wire + 16, body, n);
 			m = sm_deserialize(wire, n + 16);
 			CHECK(m != NULL, "%s: sm_deserialize NULL", what);
