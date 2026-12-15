@@ -34,10 +34,10 @@
  * from a failed allocation.
  *
  * sm_remove demoted the map to small-set form after __sm_map_unset had
- * already failed with ENOSPC.  A map holding only {156} in a sparse
- * chunk whose words are at exact fit (as sm_offset leaves it) cannot
- * take the extra vector the clear needs, so the call fails, and the
- * demote then rewrote it as a small-set map.
+ * already failed with ENOSPC.  A clear that turns a ONES word MIXED in
+ * an exact-fit buffer cannot take the payload word it needs, so the call
+ * fails and must leave the map as it was.  A clear that only shrinks the
+ * stream (emptying a chunk) needs no room and succeeds.
  */
 #define SM_EXPOSE_STRUCT 1
 #include <sm.h>
@@ -233,15 +233,26 @@ remove_full(void)
 	errno = 0;
 	rc = sm_remove(m, 156);
 	err = errno;
-	/* With room it would succeed; at exact fit it must fail cleanly. */
-	if (rc == 156) {
-		fprintf(stderr, "sm_remove(156): unexpected success at exact "
-		    "fit (the case no longer reproduces)\n");
+	/* Emptying the chunk shrinks the stream, so it needs no room. */
+	if (rc != 156 || sm_contains(m, 156, NULL) || !sm_is_empty(m)) {
+		fprintf(stderr, "sm_remove(156) of {156} at exact fit: rc %"
+		    PRIu64 " errno %d\n", rc, err);
 		failures++;
-	} else {
-		expect_unchanged("sm_remove(156) of {156} at exact fit", &s, m,
-		    rc, err);
 	}
+	sm_free(m);
+
+	/* Clearing one bit of a ONES word turns it MIXED, which needs a
+	 * payload word that an exact-fit buffer does not have. */
+	m = sm_create(1024);
+	sm_add_range(m, 5120, 5184);
+	sm_add(m, 5000);
+	m = sm_set_data_size(m, NULL, sm_get_size(m));
+	take(&s, m);
+	errno = 0;
+	rc = sm_remove(m, 5150);
+	err = errno;
+	expect_unchanged("sm_remove(5150) of a ONES word at exact fit", &s, m,
+	    rc, err);
 	sm_free(m);
 }
 
@@ -288,11 +299,70 @@ add_reduced_capacity_full(void)
 	sm_free(m);
 }
 
+/* sm_add that fails for room next to a stretch of full words: the
+ * failed add must leave the bytes alone.  The body is a set-op result
+ * the review fuzzer found, little-endian words. */
+static void
+add_beside_full_words(void)
+{
+	static const uint64_t body[] = {
+		UINT64_C(0x0000000000000004), UINT64_C(0x0000000000000000), UINT64_C(0x8000000a0282a8aa),
+		UINT64_C(0xff00100000000800), UINT64_C(0x0000000000000fff), UINT64_C(0x0000000000000004),
+		UINT64_C(0x0000000800000004), UINT64_C(0x0000000000200000), UINT64_C(0x0000000000000002),
+		UINT64_C(0x0000000000000004), UINT64_C(0x0021000000000001), UINT64_C(0x0000000000000002),
+		UINT64_C(0x0000040000000000), UINT64_C(0x0000000000000100), UINT64_C(0x0000000080000000),
+		UINT64_C(0xfffffffffffffffc), UINT64_C(0x0000000000000800), UINT64_C(0xffffffffffffffff),
+		UINT64_C(0x0000000000001000), UINT64_C(0x0000000000000bff), UINT64_C(0x07ffffffffffffff),
+		UINT64_C(0x0000000000004800), UINT64_C(0x0000200000000000), UINT64_C(0x0000004000000000),
+	};
+	uint8_t bytes[sizeof(body)];
+	sm_t *m;
+	snap_t s;
+	uint64_t rc;
+	int err;
+	size_t i;
+	for (i = 0; i < sizeof(body) / 8; i++) {
+		int b;
+		for (b = 0; b < 8; b++)
+			bytes[i * 8 + (size_t)b] = (uint8_t)(body[i] >> (8 * b));
+	}
+	m = sm_open_copy(bytes, sizeof(bytes), 0);
+	if (m == NULL) {
+		fprintf(stderr, "add_beside_full_words: body rejected\n");
+		failures++;
+		return;
+	}
+	take(&s, m);
+	errno = 0;
+	rc = sm_add(m, 4480);
+	err = errno;
+	expect_unchanged("sm_add(4480) beside full words at exact fit", &s, m, rc,
+	    err);
+	sm_free(m);
+}
+
+/* The first add into an empty chunk-mode map needs only the 24 bytes of
+ * its chunk, not the insert slack. */
+static void
+first_add_exact(void)
+{
+	uint8_t buf[32];
+	sm_t m;
+	sm_init(&m, buf, sizeof(buf));
+	if (sm_add(&m, 1024) != 1024 || sm_get_size(&m) != 32 ||
+	    !sm_validate(&m)) {
+		fprintf(stderr, "sm_add(1024) into a 32-byte buffer failed\n");
+		failures++;
+	}
+}
+
 int
 main(void)
 {
 	add_into_empty();
 	add_reduced_capacity_full();
+	add_beside_full_words();
+	first_add_exact();
 	add_past_small();
 	add_past_small_slack();
 	inplace_alloc_failure();

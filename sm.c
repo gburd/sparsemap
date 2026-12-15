@@ -3584,9 +3584,10 @@ __sm_map_unset(sm_t *map, uint64_t idx, const bool coalesce)
 	const uint64_t ret_idx = idx;
 	__sm_assert(sm_get_size(map) >= SM_SIZEOF_OVERHEAD);
 
-	/* Clearing a bit could require an additional vector, let's ensure we have that
-	 * space available in the buffer first, or ENOMEM now. */
-	SM_ENOUGH_SPACE(SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t));
+	/* No up-front space check: only a ONES word turning MIXED below
+	 * grows the stream, and it checks for itself.  Every other clear
+	 * shrinks the stream or leaves it alone, so it works in a full
+	 * buffer. */
 
 	/* Determine if there is a chunk that could contain this index. */
 	offset = (size_t)__sm_get_chunk_offset(map, idx, NULL);
@@ -3820,11 +3821,9 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 	uint8_t *p;
 	__sm_assert(sm_get_size(map) >= SM_SIZEOF_OVERHEAD);
 
-	/*
-	 * Setting a bit could require an additional vector, let's ensure we have that
-	 * space available in the buffer first, or ENOMEM now.
-	 */
-	SM_ENOUGH_SPACE(SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t));
+	/* No up-front space check: each path below that grows the stream
+	 * checks for the bytes it needs before it writes, so a set that
+	 * only rewrites a word or a descriptor works in a full buffer. */
 
 	/* Determine if there is a chunk that could contain this index. */
 	offset = (size_t)__sm_get_chunk_offset(map, idx, cur);
@@ -3849,10 +3848,10 @@ __sm_map_set(sm_t *map, uint64_t idx, const bool coalesce, sm_cursor_t *cur)
 		 */
 		const uint8_t buf[SM_SIZEOF_OVERHEAD +
 		    (sizeof(__sm_bitvec_t) * 2)] = { 0 };
-		/* Capacity was established by the SM_ENOUGH_SPACE() above; a
-		 * failure here would mean that check and this size disagree,
-		 * so propagate ENOSPC rather than corrupt the buffer. */
-		if (SM_UNLIKELY(!__sm_append_data(map, &buf[0], sizeof(buf)))) {
+		/* An append, not an insert, so no SM_ENOUGH_SPACE slack:
+		 * __sm_append_data checks for exactly these bytes and fails
+		 * with ENOSPC, writing nothing, when they do not fit. */
+		if (!__sm_append_data(map, &buf[0], sizeof(buf))) {
 			return (SM_IDX_MAX);
 		}
 		p = __sm_get_chunk_data(map, 0);
