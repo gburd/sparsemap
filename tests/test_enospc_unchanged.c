@@ -264,10 +264,35 @@ add_past_small_slack(void)
 	sm_free(m);
 }
 
+/* sm_add into an exact-fit sm_offset result whose chunk has NONE slots:
+ * widening the chunk rewrites its descriptor, so the add must find no
+ * room before it widens. */
+static void
+add_reduced_capacity_full(void)
+{
+	sm_t *src = sm_create(0);
+	sm_t *m;
+	snap_t s;
+	uint64_t rc;
+	int err;
+	sm_add_grow(&src, 1069);
+	m = sm_offset(src, -490);
+	sm_free(src);
+	m = sm_set_data_size(m, NULL, sm_get_size(m));
+	take(&s, m);
+	errno = 0;
+	rc = sm_add(m, 960);
+	err = errno;
+	expect_unchanged("sm_add(960) into an exact-fit sm_offset result", &s,
+	    m, rc, err);
+	sm_free(m);
+}
+
 int
 main(void)
 {
 	add_into_empty();
+	add_reduced_capacity_full();
 	add_past_small();
 	add_past_small_slack();
 	inplace_alloc_failure();
