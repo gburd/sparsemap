@@ -3252,6 +3252,42 @@ __sm_small_is_better(uint64_t maxbit, size_t small_bytes, size_t chunk_bytes)
 	return (chunk_bytes == 0 || small_bytes <= chunk_bytes);
 }
 
+static bool __sm_promote(sm_t *map);
+
+/*
+ * After a point add or remove touched word `w` of small map `map`,
+ * restore the invariant that a small map is never larger than its chunk
+ * form (promoting when the chunk form is strictly smaller; it then
+ * always fits).  `grew` says the word count rose.
+ *
+ * The full comparison runs only when it can change the answer.  Before
+ * the op the small form was no larger.  The small form changes size only
+ * when the word count changes, and the chunk form shrinks only when the
+ * touched word turns into a full word (a ONES flag replaces a payload
+ * word) or an empty one (a ZEROS flag does).  A shrinking word count
+ * leaves the touched word empty, so any other outcome keeps the old
+ * answer.
+ */
+static void
+__sm_small_settle(sm_t *map, size_t w, bool grew)
+{
+	if (!grew && w < __sm_small_nwords(map)) {
+		const uint64_t x = __sm_small_words(map)[w];
+		if (x != 0 && x != ~(uint64_t)0) {
+			return;
+		}
+	}
+	/* A small form of at most 24 bytes (one or two words) is never
+	 * larger than a chunk form, whose smallest is 24 bytes. */
+	if (__sm_small_nwords(map) <= 2) {
+		return;
+	}
+	if (!__sm_small_is_better(__sm_small_maximum(map),
+	        __sm_small_bytes(map), __sm_small_chunk_bytes(map))) {
+		(void)__sm_promote(map);
+	}
+}
+
 /*
  * Convert a small-mode map to chunk mode in place, within the existing
  * buffer capacity.  Returns true on success; false (ENOSPC) if the
@@ -3344,6 +3380,24 @@ __sm_try_demote(sm_t *map)
 		return;
 	}
 	__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+	/* The small form needs a word for every slot up to the highest one
+	 * holding data, plus its header.  The highest data slot is the top
+	 * set bit of the descriptor's high bits (ONES and MIXED are the
+	 * flags with the high bit set), so both tests that can refuse the
+	 * demote are a few instructions, and the chunk is expanded only
+	 * when the demote will happen. */
+	{
+		const __sm_bitvec_t hi = chunk.m_data[0] & SM_DESC_HI_BITS;
+		if (hi != 0) {
+			const size_t top_slot = (size_t)(63 - SM_CLZ64(hi)) / 2;
+			if (top_slot >= SM_SMALL_MAX_WORDS ||
+			    SM_SIZEOF_OVERHEAD +
+			            (top_slot + 1) * sizeof(uint64_t) >
+			        map->m_data_used) {
+				return;
+			}
+		}
+	}
 	__sm_expand_sparse_chunk(&chunk, w32, cap);
 	/* Highest set bit within the chunk. */
 	hi_word = 0;
@@ -3787,21 +3841,24 @@ sm_remove(sm_t *map, const uint64_t idx)
 	__sm_card_invalidate(map);
 	if (__sm_is_small(map)) {
 		const size_t w = (size_t)(idx / 64);
-		if (w < __sm_small_nwords(map)) {
-			size_t n;
-			__sm_bitvec_unaligned_t *words;
-			__sm_small_words(map)[w] &=
-			    ~((uint64_t)1 << (idx % 64));
+		size_t n = __sm_small_nwords(map);
+		if (w < n) {
+			__sm_bitvec_unaligned_t *words = __sm_small_words(map);
+			words[w] &= ~((uint64_t)1 << (idx % 64));
 			/* Shrink the trailing all-zero words so the footprint
-			 * tracks the new maximum index. */
-			n = __sm_small_nwords(map);
-			words = __sm_small_words(map);
-			while (n > 0 && words[n - 1] == 0) {
-				n--;
+			 * tracks the new maximum index.  Only clearing the
+			 * last word can leave one. */
+			if (w + 1 == n && words[w] == 0) {
+				while (n > 0 && words[n - 1] == 0) {
+					n--;
+				}
+				__sm_small_set_header(map, n);
+				map->m_data_used = SM_SIZEOF_OVERHEAD +
+				    n * sizeof(uint64_t);
 			}
-			__sm_small_set_header(map, n);
-			map->m_data_used = SM_SIZEOF_OVERHEAD +
-			    n * sizeof(uint64_t);
+			/* An emptied word can make the chunk form the smaller
+			 * one (it stores the word as a flag). */
+			__sm_small_settle(map, w, false);
 		}
 		return (idx);
 	}
@@ -4137,12 +4194,20 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		errno = EINVAL;
 		return (SM_IDX_MAX);
 	}
+	/* A bit already set in a small map changes nothing, not even the
+	 * cursor or the cached count. */
+	if (small && idx / 64 < (uint64_t)__sm_small_nwords(map) &&
+	    ((__sm_small_words(map)[(size_t)(idx / 64)] >> (idx % 64)) & 1u) !=
+	        0) {
+		return (idx);
+	}
 	__sm_card_invalidate(map);
 
 	if ((small || empty_chunk) && idx < SM_SMALL_MAX_BITS) {
 		const size_t used = map->m_data_used;
+		const size_t nw0 = small ? __sm_small_nwords(map) : 0;
+		const size_t w = (size_t)(idx / 64);
 		uint64_t rc_s;
-		uint64_t maxbit;
 		if (empty_chunk) {
 			/* Turn the empty chunk-mode buffer into an empty
 			 * small-mode map (zero words). */
@@ -4166,13 +4231,8 @@ __sm_add_dispatch(sm_t *map, uint64_t idx, sm_cursor_t *cur)
 		if (cur != NULL) {
 			__sm_cursor_reset(cur);
 		}
-		/* Keep the smaller of the two forms.  Promote only when the
-		 * chunk form is strictly smaller (it then always fits). */
-		maxbit = __sm_small_maximum(map);
-		if (!__sm_small_is_better(maxbit, __sm_small_bytes(map),
-		        __sm_small_chunk_bytes(map))) {
-			(void)__sm_promote(map);
-		}
+		/* Keep the smaller of the two forms. */
+		__sm_small_settle(map, w, __sm_small_nwords(map) != nw0);
 		return (idx);
 	}
 
@@ -4627,18 +4687,17 @@ sm_get_size(sm_t *map)
  * @param[in] map A pointer to the sm_t instance to be counted.
  * @return The total number of elements in the sparse map.
  */
+static uint64_t __sm_count_const(const sm_t *map);
+
 size_t
 sm_cardinality(sm_t *map)
 {
 	size_t count;
 	if (map == NULL)
-		return (sm_rank(map, 0, SM_IDX_MAX, true));
+		return (0);
 	if (__sm_card_is_valid(map))
 		return (__sm_card_get(map));
-	if (__sm_is_small(map))
-		count = (size_t)__sm_small_cardinality(map);
-	else
-		count = sm_rank(map, 0, SM_IDX_MAX, true);
+	count = (size_t)__sm_count_const(map);
 	__sm_card_store(map, count);
 	return (count);
 }
@@ -6521,20 +6580,35 @@ __sm_wwalk_word(const __sm_wwalk_t *w, size_t v)
 
 /*
  * The cardinality of a map that must not be written: the cached count
- * when it is valid, otherwise a count of the chunks (sm_cardinality()
- * would store the result into the cache through a const map).
+ * when it is valid, otherwise a popcount of a small map's words or of
+ * each chunk (sm_cardinality() stores the result; this cannot, through
+ * a const map).
  */
 static uint64_t
 __sm_count_const(const sm_t *map)
 {
+	size_t count;
+	uint8_t *p;
 	uint64_t n = 0;
-	if (map == NULL || sm_is_empty(map)) {
+	size_t i;
+	if (map == NULL || map->m_data_used < SM_SIZEOF_OVERHEAD) {
 		return (0);
 	}
 	if (__sm_card_is_valid(map)) {
 		return ((uint64_t)__sm_card_get(map));
 	}
-	__sm_run_pair_counts(map, NULL, &n, NULL, NULL, NULL);
+	if (__sm_is_small(map)) {
+		return (__sm_small_cardinality(map));
+	}
+	/* A popcount of each chunk: its ONES flags and its payload words. */
+	count = __sm_get_chunk_count(map);
+	p = __sm_get_chunk_data(map, 0);
+	for (i = 0; i < count; i++) {
+		__sm_chunk_t chunk;
+		__sm_chunk_init(&chunk, p + SM_SIZEOF_OVERHEAD);
+		n += (uint64_t)__sm_chunk_popcount(&chunk);
+		p += SM_SIZEOF_OVERHEAD + __sm_chunk_get_size(&chunk);
+	}
 	return (n);
 }
 

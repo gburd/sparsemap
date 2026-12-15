@@ -436,6 +436,27 @@ test_empty_bytes(void)
 		sm_free(m[i]);
 }
 
+/* A remove can make the chunk form the smaller one (an emptied word
+ * costs the chunk form nothing), and the map then takes it, so the next
+ * add finds the smaller form whichever path it takes. */
+static void
+test_remove_settles(void)
+{
+	sm_t *m = sm_create(0);
+	CHECK(sm_add_grow(&m, 16) == 16);
+	CHECK(sm_add_grow(&m, 131) == 131);
+	CHECK(sm_add_grow(&m, 320) == 320);
+	CHECK(sm_add_grow(&m, 200) == 200);
+	CHECK(sm_remove(m, 200) == 200);
+	/* {16, 131, 320}: 56 bytes small, 48 as one sparse chunk. */
+	CHECK(!is_small(m));
+	CHECK(sm_get_size(m) == 48);
+	CHECK(sm_add_grow(&m, 191) == 191);
+	CHECK(sm_get_size(m) == 48);
+	CHECK(sm_validate(m));
+	sm_free(m);
+}
+
 int
 main(void)
 {
@@ -448,6 +469,7 @@ main(void)
 	test_dense_promote();
 	test_churn();
 	test_empty_bytes();
+	test_remove_settles();
 
 	fprintf(stderr, "test_smallset_transitions: %d checks, %d failure(s)\n",
 	    checks, failures);
