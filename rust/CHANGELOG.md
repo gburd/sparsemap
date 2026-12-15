@@ -4,7 +4,7 @@ All notable changes to the Rust `sparsemap` crate are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com), and
 the crate follows [SemVer](https://semver.org).
 
-## [5.11.0] - 2026-12-14
+## [5.11.0] - 2026-12-15
 
 Matches the C library at 5.11.0.  Wire format unchanged (version 2);
 `to_bytes` output is byte-identical to 5.10.0.
