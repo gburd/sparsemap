@@ -316,6 +316,18 @@ test_membership_and_boundaries(void)
 		CHECK(sm_singleton_member(one) == 0);
 		sm_free(one);
 	}
+	/* An index whose word number exceeds 32 bits names no small-map
+	 * word.  On ILP32 it once wrapped to word 0: bit 5 answered for
+	 * 2^38 + 5, and removing 2^38 + 5 cleared it. */
+	{
+		const uint64_t far = (UINT64_C(1) << 38) + 5;
+		sm_t *m = sm_create(64);
+		CHECK(sm_add(m, 5) == 5 && is_small(m));
+		CHECK(!sm_contains(m, far, NULL));
+		CHECK(sm_remove(m, far) == far);
+		CHECK(sm_contains(m, 5, NULL) && sm_cardinality(m) == 1);
+		sm_free(m);
+	}
 }
 
 /* ------------------------------------------------------------------ */

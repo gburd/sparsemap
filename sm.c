@@ -2575,11 +2575,11 @@ __sm_small_set_header(sm_t *map, size_t nwords)
 static bool
 __sm_small_contains(const sm_t *map, uint64_t idx)
 {
-	const size_t w = (size_t)(idx / 64);
-	if (w >= __sm_small_nwords(map)) {
+	if (idx / 64 >= (uint64_t)__sm_small_nwords(map)) {
 		return (false);
 	}
-	return ((__sm_small_words(map)[w] >> (idx % 64)) & 1u);
+	return ((__sm_small_words(map)[(size_t)(idx / 64)] >> (idx % 64)) &
+	    1u);
 }
 
 /* Population count of a small-mode map. */
@@ -5873,9 +5873,9 @@ sm_remove(sm_t *map, const uint64_t idx)
 	}
 	__sm_card_invalidate(map);
 	if (__sm_is_small(map)) {
-		const size_t w = (size_t)(idx / 64);
 		size_t n = __sm_small_nwords(map);
-		if (w < n) {
+		if (idx / 64 < (uint64_t)n) {
+			const size_t w = (size_t)(idx / 64);
 			__sm_bitvec_unaligned_t *words = __sm_small_words(map);
 			words[w] &= ~((uint64_t)1 << (idx % 64));
 			/* Shrink the trailing all-zero words so the footprint
