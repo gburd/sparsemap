@@ -2,7 +2,7 @@
   description = "Sparse, compressed bitmap library (C, MIT-licensed).";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     utils.url = "github:numtide/flake-utils";
   };
 
@@ -20,10 +20,11 @@
           # in-process FFI -- a prebuilt libhegel shared object plus the
           # tagged <hegel.h>.  No server, no libcbor/zlib (this replaces
           # the deprecated gburd/hegel-c socket client).  Pinned to the
-          # v0.30.3 release; the property tests link -lhegel against it.
-          hegelVersion = "v0.30.3";
+          # libhegel-v0.47.1 release; the property tests link -lhegel
+          # against it.
+          hegelVersion = "libhegel-v0.47.1";
           hegelAsset = {
-            "x86_64-linux"   = { f = "libhegel-linux-amd64.so";    h = "sha256-sN6OXYTMhN8QjBMfLo6Mzq8zkMIB0zr/ExKCifxuHgI="; };
+            "x86_64-linux"   = { f = "libhegel-linux-amd64.so";    h = "sha256-KAdTUzpH9LImz5Zl9N5So1ViqpkYGU217W25dgjLYRM="; };
             "aarch64-linux"  = { f = "libhegel-linux-arm64.so";    h = null; };
             "x86_64-darwin"  = { f = "libhegel-darwin-arm64.dylib"; h = null; };
             "aarch64-darwin" = { f = "libhegel-darwin-arm64.dylib"; h = null; };
@@ -32,10 +33,10 @@
             if (hegelAsset ? ${system}) && (hegelAsset.${system}.h != null)
             then
               let a = hegelAsset.${system};
-                  soName = if pkgs.stdenv.isDarwin then "libhegel.dylib" else "libhegel.so";
+                  soName = if pkgs.stdenv.hostPlatform.isDarwin then "libhegel.dylib" else "libhegel.so";
                   header = pkgs.fetchurl {
                     url = "https://raw.githubusercontent.com/hegeldev/hegel-rust/${hegelVersion}/hegel-c/include/hegel.h";
-                    hash = "sha256-zmldwtgH+yF9Ung1HRMaffb3pv+GCLfUJy9m6Xd0sno=";
+                    hash = "sha256-ahb09ykHHiJP0Ojv1lbTPxVewM1QCxOvETrxs9P+YKg=";
                   };
                   so = pkgs.fetchurl {
                     url = "https://github.com/hegeldev/hegel-rust/releases/download/${hegelVersion}/${a.f}";

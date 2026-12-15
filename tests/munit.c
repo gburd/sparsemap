@@ -275,7 +275,19 @@ munit_log_errno(MunitLogLevel level, FILE *fp, const char *msg)
   munit_error_str[0] = '\0';
 
 #if !defined(_WIN32)
-  strerror_r(errno, munit_error_str, MUNIT_STRERROR_LEN);
+  /* _GNU_SOURCE selects the GNU strerror_r, which returns the message
+   * (possibly a static string, not the buffer); the XSI one returns an
+   * int.  Use the message only from the GNU form. */
+#if defined(_GNU_SOURCE) && !defined(__APPLE__) && !defined(__FreeBSD__)
+  {
+    const char *m = strerror_r(errno, munit_error_str, MUNIT_STRERROR_LEN);
+    if (m != munit_error_str)
+      snprintf(munit_error_str, MUNIT_STRERROR_LEN, "%s", m);
+  }
+#else
+  if (strerror_r(errno, munit_error_str, MUNIT_STRERROR_LEN) != 0)
+    munit_error_str[0] = '\0';
+#endif
 #else
   strerror_s(munit_error_str, MUNIT_STRERROR_LEN, errno);
 #endif
