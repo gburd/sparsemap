@@ -11,6 +11,7 @@
  * (The meson build does this automatically via examples/meson.build.)
  */
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,18 +55,18 @@ demo_iteration(void)
 
     printf("forward:  ");
     for (uint64_t i = SM_IDX_MAX; (i = sm_next_member(m, i, NULL)) != SM_IDX_MAX; ) {
-        printf("%lu ", i);
+        printf("%" PRIu64 " ", i);
     }
     printf("\nbackward: ");
     for (uint64_t i = SM_IDX_MAX; (i = sm_prev_member(m, i, NULL)) != SM_IDX_MAX; ) {
-        printf("%lu ", i);
+        printf("%" PRIu64 " ", i);
     }
     printf("\n");
 
     /* Destructive iteration: pop_first drains the lowest element. */
     printf("pop_first drain: ");
     while (!sm_is_empty(m)) {
-        printf("%lu ", sm_pop_first(m));
+        printf("%" PRIu64 " ", sm_pop_first(m));
     }
     printf("\n");
 
@@ -134,7 +135,7 @@ demo_statistics(void)
     sm_statistics(m, &s);
     printf("chunks: total=%zu rle=%zu sparse=%zu\n",
            s.chunks_total, s.chunks_rle, s.chunks_sparse);
-    printf("bits:   total=%lu in_rle=%lu in_sparse=%lu\n",
+    printf("bits:   total=%" PRIu64 " in_rle=%" PRIu64 " in_sparse=%" PRIu64 "\n",
            s.bits_set, s.bits_in_rle, s.bits_in_sparse);
     printf("bytes:  used=%zu capacity=%zu / per_set_bit=%.4f\n",
            s.bytes_used, s.bytes_capacity, s.bytes_per_set_bit);

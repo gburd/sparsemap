@@ -2465,7 +2465,7 @@ test_scale_spans_come_spans_go(const MunitParameter params[], void *data)
       do {
         int s = munit_rand_int_range(1, 30);
         int o = munit_rand_int_range(1, 268435456 - s - 1);
-        size_t b = sm_span(map, o, s, true);
+        uint64_t b = sm_span(map, o, s, true);
         if (b == SM_IDX_MAX) {
           continue;
         }
