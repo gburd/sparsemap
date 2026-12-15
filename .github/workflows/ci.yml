@@ -154,7 +154,7 @@ jobs:
       - name: Install 32-bit toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib meson ninja-build pkg-config
+          sudo apt-get install -y gcc-multilib clang meson ninja-build pkg-config
       - name: Write meson ILP32 cross file
         run: |
           mkdir -p .ci
@@ -170,6 +170,10 @@ jobs:
           cpu = 'i686'
           endian = 'little'
           EOF
+      - name: No implicit 64-to-32-bit narrowing in sm.c
+        # A member index or count in a 32-bit size_t loses its high
+        # word; every narrowing in sm.c must be an explicit cast.
+        run: clang --target=i386-linux-gnu -m32 -O2 -std=c17 -D_GNU_SOURCE -Wshorten-64-to-32 -Werror -fsyntax-only -I. sm.c
       - name: Setup meson (ILP32)
         run: meson setup builddir-ilp32 --cross-file .ci/ilp32.ini
       - name: Build
