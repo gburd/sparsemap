@@ -3432,6 +3432,79 @@ __sm_materialize(const sm_t *small)
 	return (m);
 }
 
+/* The word-wise operations __sm_small_setop applies. */
+enum {
+	SM_SMALL_OR,
+	SM_SMALL_AND,
+	SM_SMALL_ANDNOT,
+	SM_SMALL_XOR
+};
+
+/*
+ * A set operation on two small-set maps, done on their words.  The
+ * result is allocated at its exact size and ends in the form an add of
+ * its members would leave: small unless the chunk form is strictly
+ * smaller (see __sm_add_dispatch).  Returns NULL for an empty result
+ * (the sm_union family's convention) and on allocation failure, with
+ * errno ENOMEM in that case only.
+ */
+static sm_t *
+__sm_small_setop(const sm_t *a, const sm_t *b, int op)
+{
+	const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+	const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+	const size_t na = __sm_small_nwords(a);
+	const size_t nb = __sm_small_nwords(b);
+	const size_t n = na > nb ? na : nb;
+	uint64_t w[SM_SMALL_MAX_WORDS];
+	size_t len = 0;
+	size_t i;
+	sm_t *r;
+
+	/* Compute every word, then trim the trailing zero words. */
+	for (i = 0; i < n; i++) {
+		const __sm_bitvec_t x = i < na ? wa[i] : 0;
+		const __sm_bitvec_t y = i < nb ? wb[i] : 0;
+		switch (op) {
+		case SM_SMALL_OR:
+			w[i] = x | y;
+			break;
+		case SM_SMALL_AND:
+			w[i] = x & y;
+			break;
+		case SM_SMALL_ANDNOT:
+			w[i] = x & ~y;
+			break;
+		default:
+			w[i] = x ^ y;
+			break;
+		}
+		if (w[i] != 0) {
+			len = i + 1;
+		}
+	}
+	if (len == 0) {
+		return (NULL);
+	}
+
+	/* Lay the words down as a small body in an exact-size map. */
+	r = sm_create(SM_SIZEOF_OVERHEAD + len * sizeof(uint64_t));
+	if (r == NULL) {
+		errno = ENOMEM;
+		return (NULL);
+	}
+	__sm_small_set_header(r, len);
+	memcpy(__sm_small_words(r), w, len * sizeof(uint64_t));
+	r->m_data_used = SM_SIZEOF_OVERHEAD + len * sizeof(uint64_t);
+
+	/* A chunk form that is strictly smaller always fits in place. */
+	if (!__sm_small_is_better(__sm_small_maximum(r), __sm_small_bytes(r),
+	        __sm_small_chunk_bytes(r))) {
+		(void)__sm_promote(r);
+	}
+	return (r);
+}
+
 /*
  * Return a chunk-mode view of `map` for the raw-chunk-walking read and
  * set-algebra paths.  If the map is already chunk mode (or NULL) it is
@@ -6008,6 +6081,11 @@ typedef struct {
 	 * one. */
 	uint64_t run_lo[SM_CHUNK_MAX_CAPACITY / 2 + 1];
 	uint64_t run_hi[SM_CHUNK_MAX_CAPACITY / 2 + 1];
+	/* Small-set maps: the words, decoded one 32-word window per step
+	 * (count is then the number of windows), so a window yields at most
+	 * as many runs as a chunk does. */
+	const __sm_bitvec_unaligned_t *small;
+	size_t nsmall;
 	size_t nruns;
 	size_t next_run;
 } __sm_run_iter_t;
@@ -6062,36 +6140,25 @@ __sm_run_append_word(uint64_t *run_lo, uint64_t *run_hi, size_t *nruns,
 static void
 __sm_run_iter_init(__sm_run_iter_t *it, const sm_t *map)
 {
-	memset(it, 0, sizeof(*it));
+	/* Clear only the scalar state.  The run arrays are written before
+	 * they are read (nruns bounds every read), and zeroing their 16 KiB
+	 * cost more than the whole walk of a small map. */
+	it->idx = 0;
+	it->p = NULL;
+	it->nruns = 0;
+	it->next_run = 0;
 	it->map = map;
+	it->small = NULL;
+	it->nsmall = 0;
 	if (map == NULL || sm_is_empty(map)) {
 		it->count = 0;
 		return;
 	}
 	if (__sm_is_small(map)) {
-		bool open;
-		uint64_t cur_lo;
-		uint64_t cur_hi;
-		size_t i;
-		/* Decode the whole small map into the run buffer up front and
-		 * leave count == 0 so __sm_run_next just drains it.  A small
-		 * map spans < SM_SMALL_MAX_BITS (<= 1024) bits, whose worst
-		 * case (alternating) is 512 runs -- well within the buffer. */
-		const __sm_bitvec_unaligned_t *w = __sm_small_words(map);
-		const size_t n = __sm_small_nwords(map);
-		it->count = 0;
-		it->nruns = 0;
-		it->next_run = 0;
-		open = false;
-		cur_lo = 0; cur_hi = 0;
-		for (i = 0; i < n; i++) {
-			__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns,
-			    &open, &cur_lo, &cur_hi, (uint64_t)i * 64, w[i]);
-		}
-		if (open) {
-			it->run_lo[it->nruns] = cur_lo;
-			it->run_hi[it->nruns++] = cur_hi;
-		}
+		it->small = __sm_small_words(map);
+		it->nsmall = __sm_small_nwords(map);
+		it->count = (it->nsmall + SM_FLAGS_PER_INDEX - 1) /
+		    SM_FLAGS_PER_INDEX;
 		return;
 	}
 	it->count = __sm_get_chunk_count(map);
@@ -6159,6 +6226,36 @@ __sm_run_decode_chunk(__sm_run_iter_t *it, __sm_idx_t start)
 }
 
 /*
+ * Decompose window `win` (words [32 win, 32 win + 32)) of a small-set
+ * map into its runs, like __sm_run_decode_chunk does for a chunk.  A run
+ * that crosses into the next window is cut at the window edge, just as
+ * a chunk boundary cuts it in chunk form, so both forms of one set yield
+ * the same run sequence.
+ */
+static void
+__sm_run_decode_small(__sm_run_iter_t *it, size_t win)
+{
+	const size_t first = win * SM_FLAGS_PER_INDEX;
+	size_t last = first + SM_FLAGS_PER_INDEX;
+	bool open = false;
+	uint64_t cur_lo = 0, cur_hi = 0;
+	size_t i;
+	if (last > it->nsmall) {
+		last = it->nsmall;
+	}
+	it->nruns = 0;
+	it->next_run = 0;
+	for (i = first; i < last; i++) {
+		__sm_run_append_word(it->run_lo, it->run_hi, &it->nruns, &open,
+		    &cur_lo, &cur_hi, (uint64_t)i * 64, it->small[i]);
+	}
+	if (open) {
+		it->run_lo[it->nruns] = cur_lo;
+		it->run_hi[it->nruns++] = cur_hi;
+	}
+}
+
+/*
  * Yield the next run.  Returns false when exhausted.
  */
 static bool
@@ -6178,6 +6275,10 @@ __sm_run_next(__sm_run_iter_t *it, uint64_t *lo, uint64_t *hi)
 		/* Current chunk exhausted; decode the next one. */
 		if (it->idx >= it->count) {
 			return (false);
+		}
+		if (it->small != NULL) {
+			__sm_run_decode_small(it, it->idx++);
+			continue;
 		}
 		start = __sm_load_idx((const uint8_t *)it->p);
 		__sm_chunk_init(&chunk, it->p + SM_SIZEOF_OVERHEAD);
@@ -6257,6 +6358,34 @@ __sm_run_pair_counts(const sm_t *a, const sm_t *b, uint64_t *cnt_a,
 }
 
 /*
+ * __sm_run_pair_any for two small-set maps: the same answer from a
+ * walk over their words.  A word past the end of either map is zero.
+ */
+static bool
+__sm_small_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
+{
+	const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+	const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+	const size_t na = __sm_small_nwords(a);
+	const size_t nb = __sm_small_nwords(b);
+	const size_t n = na < nb ? na : nb;
+	size_t i;
+	for (i = 0; i < n; i++) {
+		const __sm_bitvec_t x = wa[i];
+		const __sm_bitvec_t y = wb[i];
+		if ((want_shared ? (x & y) : (x & ~y)) != 0) {
+			return (true);
+		}
+	}
+	if (want_shared) {
+		return (false);
+	}
+	/* a's words past b's end are all members b lacks; the canonical
+	 * form ends on a nonzero word, so any such word holds one. */
+	return (na > nb);
+}
+
+/*
  * One early-exit lockstep pass over two maps' runs.  With want_shared
  * it reports whether a and b share a member; otherwise whether a holds
  * a member b lacks.  Either answer is found at the first run of a that
@@ -6271,6 +6400,9 @@ __sm_run_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
 	__sm_run_iter_t ia, ib;
 	uint64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
 	bool have_a, have_b;
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_pair_any(a, b, want_shared));
+	}
 	__sm_run_iter_init(&ia, a);
 	__sm_run_iter_init(&ib, b);
 	have_a = __sm_run_next(&ia, &alo, &ahi);
@@ -6303,8 +6435,8 @@ __sm_run_pair_any(const sm_t *a, const sm_t *b, bool want_shared)
 /*
  * A forward walk over a map's chunks for the window-wise counts below.
  * Each step exposes one sparse chunk at `lo` whose 32 words can be read
- * with __sm_wwalk_word().  A small-set map is presented as one window at
- * 0 holding its words.  Only __sm_pair_inter_count() uses it.
+ * with __sm_wwalk_word().  A small-set map is presented as its 32-word
+ * windows from 0.  Only __sm_pair_inter_count() uses it.
  */
 typedef struct {
 	const uint8_t *p;      /* next chunk in the stream */
@@ -6316,7 +6448,8 @@ typedef struct {
 	size_t nsmall;
 } __sm_wwalk_t;
 
-/* Load the chunk at w->p into w, or return false at the end. */
+/* Load the chunk at w->p into w, or return false at the end.  A small
+ * map steps one 32-word window at a time. */
 static bool
 __sm_wwalk_next(__sm_wwalk_t *w)
 {
@@ -6326,6 +6459,12 @@ __sm_wwalk_next(__sm_wwalk_t *w)
 		return (false);
 	}
 	w->left--;
+	if (w->small != NULL) {
+		w->small += SM_FLAGS_PER_INDEX;
+		w->nsmall -= SM_FLAGS_PER_INDEX;
+		w->lo += SM_CHUNK_MAX_CAPACITY;
+		return (true);
+	}
 	w->lo = __sm_load_idx(w->p);
 	__sm_chunk_init(&chunk,
 	    (uint8_t *)(uintptr_t)(w->p + SM_SIZEOF_OVERHEAD));
@@ -6344,9 +6483,11 @@ __sm_wwalk_init(__sm_wwalk_t *w, const sm_t *map)
 		return (false);
 	}
 	if (__sm_is_small(map)) {
+		/* Window 0 is current; `left` counts the windows after it. */
 		w->small = __sm_small_words(map);
 		w->nsmall = __sm_small_nwords(map);
 		w->lo = 0;
+		w->left = (w->nsmall - 1) / SM_FLAGS_PER_INDEX;
 		return (true);
 	}
 	w->left = __sm_get_chunk_count(map);
@@ -6399,8 +6540,8 @@ __sm_count_const(const sm_t *map)
 
 /*
  * |a & b|, computed window by window.  Every window is a 2048-bit sparse
- * chunk on a 2048 boundary (a small-set map is one window at 0), so two
- * windows either share a start or do not overlap.  Windows at the same
+ * chunk on a 2048 boundary (a small-set map's words form windows from
+ * 0), so two windows either share a start or do not overlap.  Windows at the same
  * start are ANDed word by word and popcounted, visiting only the slots
  * where both descriptors are ONES or MIXED.  Cost is O(chunks_a +
  * chunks_b) words, independent of how many members a mixed word holds.
@@ -7066,6 +7207,8 @@ sm_xor(const sm_t *a, const sm_t *b)
 		return (sm_copy(b));
 	if (sm_is_empty(b))
 		return (sm_copy(a));
+	if (__sm_is_small(a) && __sm_is_small(b))
+		return (__sm_small_setop(a, b, SM_SMALL_XOR));
 
 	/* Allocate a result big enough for the union (upper bound). */
 	cap = sm_get_capacity(a) + sm_get_capacity(b);
@@ -7382,6 +7525,21 @@ sm_equals(const sm_t *a, const sm_t *b)
 		return (true);
 	if (a_empty != b_empty)
 		return (false);
+	/* Two small maps are canonical (no trailing zero word), so equal
+	 * sets have equal words. */
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		const size_t n = __sm_small_nwords(a);
+		const __sm_bitvec_unaligned_t *wa = __sm_small_words(a);
+		const __sm_bitvec_unaligned_t *wb = __sm_small_words(b);
+		size_t i;
+		if (n != __sm_small_nwords(b))
+			return (false);
+		for (i = 0; i < n; i++) {
+			if (wa[i] != wb[i])
+				return (false);
+		}
+		return (true);
+	}
 
 	/* Two sets are equal iff their maximal-run decompositions are the
 	 * identical interval sequence.  Walk both run streams in lockstep
@@ -8170,6 +8328,9 @@ sm_intersection(const sm_t *a, const sm_t *b)
 	if (a == NULL || b == NULL) {
 		return (NULL);
 	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_AND));
+	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
 		const sm_t *va = __sm_chunk_view(a, &oa);
@@ -8395,6 +8556,9 @@ sm_difference(const sm_t *a, const sm_t *b)
 	if (a == NULL) {
 		return (NULL);
 	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_ANDNOT));
+	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
 		const sm_t *va = __sm_chunk_view(a, &oa);
@@ -8618,6 +8782,9 @@ sm_union(const sm_t *a, const sm_t *b)
 	__sm_check_invariants(b);
 	if (a == NULL && b == NULL) {
 		return (NULL);
+	}
+	if (__sm_is_small(a) && __sm_is_small(b)) {
+		return (__sm_small_setop(a, b, SM_SMALL_OR));
 	}
 	if (__sm_is_small(a) || __sm_is_small(b)) {
 		bool oa, ob;
