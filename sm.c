@@ -2184,10 +2184,10 @@ __sm_chunk_rle_capacity_limit(const sm_t *map, const __sm_idx_t start,
     const size_t length, const size_t offset)
 {
 	/* Calculate where the data extends to */
-	const size_t data_end = start + length;
+	const uint64_t data_end = start + length;
 
 	/* Round up to next VEC boundary (2048-aligned) */
-	size_t capacity =
+	uint64_t capacity =
 	    ((data_end + SM_CHUNK_MAX_CAPACITY - 1) / SM_CHUNK_MAX_CAPACITY) *
 	        SM_CHUNK_MAX_CAPACITY -
 	    start;
@@ -2199,7 +2199,7 @@ __sm_chunk_rle_capacity_limit(const sm_t *map, const __sm_idx_t start,
 	    map->m_data_used - (SM_SIZEOF_OVERHEAD + sizeof(__sm_bitvec_t))) {
 		uint8_t *p = __sm_get_chunk_data(map, next_offset);
 		const __sm_idx_t next_start = __sm_load_idx((const uint8_t *)p);
-		const size_t available = next_start - start;
+		const uint64_t available = next_start - start;
 
 		/* Use whichever is smaller: VEC-aligned or available space */
 		if (available < capacity) {
@@ -2218,7 +2218,7 @@ __sm_chunk_rle_capacity_limit(const sm_t *map, const __sm_idx_t start,
 		capacity = SM_CHUNK_RLE_MAX_BODY;
 	}
 
-	return (capacity);
+	return ((size_t)capacity); /* <= SM_CHUNK_RLE_MAX_BODY */
 }
 
 /**
@@ -3024,7 +3024,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							    __sm_chunk_is_rle(
 							        &adj);
 							/* Calculate new length as span from adjacent start to end of current run */
-							const size_t new_length =
+							const uint64_t new_length =
 							    (start +
 							        run_length) -
 							    adj_start;
@@ -3032,13 +3032,13 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							 * Derive capacity from VEC-aligned boundaries, looking past the
 							 * current chunk (being absorbed) to find the real next neighbor.
 							 */
-							const size_t
+							const uint64_t
 							    merge_data_end =
 							        adj_start +
 							    new_length;
 							bool can_coalesce =
 							    true;
-							size_t new_capacity =
+							uint64_t new_capacity =
 							    ((merge_data_end +
 							         SM_CHUNK_MAX_CAPACITY -
 							         1) /
@@ -3069,7 +3069,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 								        __sm_get_chunk_data(
 								            map,
 								            post_offset));
-								const size_t avail =
+								const uint64_t avail =
 								    next_start -
 								    adj_start;
 								if (avail <
@@ -3100,12 +3100,13 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							if (can_coalesce) {
 								__sm_chunk_set_rle(
 								    &adj);
+								/* Both <= SM_CHUNK_RLE_MAX_BODY. */
 								__sm_chunk_rle_set_capacity(
 								    &adj,
-								    new_capacity);
+								    (size_t)new_capacity);
 								__sm_chunk_rle_set_length(
 								    &adj,
-								    new_length);
+								    (size_t)new_length);
 								__sm_remove_data(
 								    map, offset,
 								    SM_SIZEOF_OVERHEAD +
@@ -3171,10 +3172,11 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 				 * use it to calculate accurate run length (prevents overestimation) */
 				if (is_set_op && idx != SM_IDX_MAX &&
 				    idx >= adj_start) {
-					const size_t idx_based_length =
+					const uint64_t idx_based_length =
 					    idx - adj_start + 1;
 					if (idx_based_length < adj_length) {
-						adj_length = idx_based_length;
+						adj_length =
+						    (size_t)idx_based_length;
 					}
 				}
 				if (adj_length) {
@@ -3192,7 +3194,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							    __sm_chunk_is_rle(
 							        &adj);
 							/* Calculate new length as span from this start to end of adjacent run */
-							const size_t new_length =
+							const uint64_t new_length =
 							    (adj_start +
 							        adj_length) -
 							    start;
@@ -3200,7 +3202,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							 * Derive capacity from VEC-aligned boundaries, looking past the
 							 * adjacent chunk (being absorbed) to find the real next neighbor.
 							 */
-							const size_t
+							const uint64_t
 							    r_data_end = start +
 							    new_length;
 							const size_t r_adj_size =
@@ -3212,7 +3214,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 							    r_adj_size;
 							bool can_coalesce =
 							    true;
-							size_t new_capacity =
+							uint64_t new_capacity =
 							    ((r_data_end +
 							         SM_CHUNK_MAX_CAPACITY -
 							         1) /
@@ -3237,7 +3239,7 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 								        __sm_get_chunk_data(
 								            map,
 								            r_post));
-								const size_t
+								const uint64_t
 								    avail =
 								        nxt -
 								    start;
@@ -3297,12 +3299,13 @@ __sm_coalesce_chunk(sm_t *map, __sm_chunk_t *chunk, size_t offset,
 								    0;
 								__sm_chunk_set_rle(
 								    chunk);
+								/* Both <= SM_CHUNK_RLE_MAX_BODY. */
 								__sm_chunk_rle_set_capacity(
 								    chunk,
-								    new_capacity);
+								    (size_t)new_capacity);
 								__sm_chunk_rle_set_length(
 								    chunk,
-								    new_length);
+								    (size_t)new_length);
 								__sm_remove_data(
 								    map,
 								    adj_offset - extra,

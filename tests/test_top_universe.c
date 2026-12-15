@@ -1140,9 +1140,32 @@ differential(long trials)
 	}
 }
 
+/*
+ * Two runs 2^47 apart near the top.  Adding the second asks
+ * __sm_chunk_rle_capacity_limit() how far the first may grow, from the
+ * gap to the next chunk start.  With that gap in a 32-bit size_t the
+ * first run's capacity came out 0x5b1, shorter than its length, and the
+ * map failed sm_validate.
+ */
+static void
+regression_capacity_gap(void)
+{
+	sm_t *m = sm_create(1 << 16);
+
+	CHECK(m != NULL && sm_add_range(m, UINT64_C(0xffff7fffffffc269),
+	    UINT64_C(0xffff7fffffffd362)), "capacity gap: first run");
+	CHECK(m != NULL && sm_add_range(m, UINT64_C(0xffffffffffffc9e6),
+	    UINT64_C(0xffffffffffffdb9d)), "capacity gap: second run");
+	CHECK(m != NULL && sm_validate(m), "capacity gap: validates");
+	CHECK(m != NULL && sm_rank(m, 0, SM_IDX_MAX - 1, true) ==
+	    0x10f9 + 0x11b7, "capacity gap: members");
+	sm_free(m);
+}
+
 int
 main(void)
 {
+	regression_capacity_gap();
 	regressions_setops();
 	regressions_rle();
 	idx_max_adders();
