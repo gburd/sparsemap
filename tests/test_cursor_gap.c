@@ -275,6 +275,11 @@ any_cursor_state(void)
 	return (0);
 }
 
+/*
+ * The cursor makes ascending gap lookups O(1) each.  A SPARSEMAP_DIAGNOSTIC
+ * build checks the map's invariants on every call, an O(map) walk, so its
+ * time says nothing about the cursor: it checks the answers only.
+ */
 static int
 cost(void)
 {
@@ -284,13 +289,15 @@ cost(void)
 	sm_cursor_t c = SM_CURSOR_INIT;
 	double t0, ms;
 
+	int rc = 1;
+
 	if (m == NULL || ids == NULL)
-		return (1);
+		goto out;
 	for (i = 0; i < nmem; i++)
 		ids[i] = i * stride + 7; /* one member per chunk */
 	if (!sm_add_many_grow(&m, ids, nmem)) {
 		fprintf(stderr, "FAIL sm_add_many_grow\n");
-		return (1);
+		goto out;
 	}
 	t0 = now_ms();
 	for (q = 0; q < nmem * stride; q += 600)
@@ -299,17 +306,21 @@ cost(void)
 	if (hits != 0) { /* q = 600j never equals 3000i + 7 */
 		fprintf(stderr, "FAIL %llu unexpected hits\n",
 		    (unsigned long long)hits);
-		return (1);
+		goto out;
 	}
+#ifndef SPARSEMAP_DIAGNOSTIC
 	if (ms >= GAP_CEILING_MS) {
 		fprintf(stderr, "FAIL 100,000 ascending gap lookups took %.3f ms\n",
 		    ms);
-		return (1);
+		goto out;
 	}
+#endif
 	printf("ascending gap lookups: %.3f ms\n", ms);
+	rc = 0;
+out:
 	sm_free(m);
 	free(ids);
-	return (0);
+	return (rc);
 }
 
 int
