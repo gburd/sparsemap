@@ -56,8 +56,8 @@ three-member set in one word (callgrind):
 | `sm_create_singleton` + free | 273 | 758 | 223 |
 
 `sm_contains` and iteration are unchanged (34 and 238 instructions
-against 19 and 104).  A union, intersection or copy of a three-member
-map takes 64 heap bytes (5.10.0: 1072).
+against 19 and 104).  The union, intersection or singleton of a
+three-member map takes 64 heap bytes (5.10.0: 1072).
 
 ### Fixed
 
