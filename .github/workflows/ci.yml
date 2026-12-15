@@ -81,7 +81,9 @@ jobs:
       - name: Valgrind check
         run: scripts/check_memory.sh builddir
 
-  # Cross-architecture builds via qemu-user-static.
+  # Cross-architecture builds under qemu user-mode emulation.  On
+  # Ubuntu 26.04 the qemu-user package ships the static emulators
+  # as qemu-<arch>, and the separate -static package is gone.
   cross-arch:
     runs-on: ubuntu-latest
     strategy:
@@ -90,15 +92,15 @@ jobs:
         include:
           - arch: aarch64
             triplet: aarch64-linux-gnu
-            qemu: qemu-aarch64-static
+            qemu: qemu-aarch64
             endian: little
           - arch: riscv64
             triplet: riscv64-linux-gnu
-            qemu: qemu-riscv64-static
+            qemu: qemu-riscv64
             endian: little
           - arch: s390x
             triplet: s390x-linux-gnu
-            qemu: qemu-s390x-static
+            qemu: qemu-s390x
             endian: big
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -109,7 +111,7 @@ jobs:
           sudo apt-get install -y \
               gcc-${{ matrix.triplet }} \
               meson ninja-build pkg-config \
-              qemu-user-static binfmt-support
+              qemu-user
 
       - name: Write meson cross file
         run: |
